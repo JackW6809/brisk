@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>iD benchmark</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="https://unpkg.com/@openstreetmap/id@2.42.3/dist/iD.css">
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; background: #1c1c1c; }
+  #id-container { height: 100%; }
+  #bench { position: fixed; z-index: 9999; left: 8px; bottom: 40px; background: rgba(0,0,0,.75); color: #fff;
+           font: 12px/1.4 monospace; padding: 6px 8px; border-radius: 4px; white-space: pre; }
+</style>
+</head>
+<body>
+<div id="id-container"></div>
+<div id="bench">loading…</div>
+<script src="https://unpkg.com/@openstreetmap/id@2.42.3/dist/iD.min.js"></script>
+<script>
+// Stock iD, pointed at the local test server (no sign-in; data is read-only here).
+// ?live uses live OpenStreetMap instead, for runTravel().
+const container = document.getElementById('id-container');
+const LIVE = new URLSearchParams(location.search).has('live');
+if (!LIVE) iD.services.osm.switch({ url: 'http://localhost:3000', apiUrl: 'http://localhost:3000' });
+const context = iD.coreContext()
+  .assetPath('https://unpkg.com/@openstreetmap/id@2.42.3/dist/')
+  .containerNode(container);
+window.context = context;
+context.init();
+
+// ?at=lon,lat,zoom picks the area (it must be one the local server has).
+const AT = (new URLSearchParams(location.search).get('at') || '-0.1276,51.5072,17').split(',').map(Number);
+const START = { lon: AT[0], lat: AT[1], zoom: AT[2] };
+const R = 6378137;
+const unproject = (x, y) => [x / R * 180 / Math.PI, (2 * Math.atan(Math.exp(y / R)) - Math.PI / 2) * 180 / Math.PI];
+const project = (lon, lat) => [R * lon * Math.PI / 180, R * Math.log(Math.tan(Math.PI / 4 + lat * Math.PI / 360))];
+const out = document.getElementById('bench');
+
+// Same path as brisk's benchmark: a 400 m loop, zooming between z16 and z18.
+window.runBench = function (total = 600) {
+  return new Promise(resolve => {
+    const c0 = project(START.lon, START.lat);
+    const dts = [], work = [];
+    let frame = 0, last = performance.now();
+    function step(now) {
+      if (frame > 0) dts.push(now - last);
+      last = now;
+      frame++;
+      const t = frame / total * 2 * Math.PI;
+      const ll = unproject(c0[0] + 400 * Math.sin(t), c0[1] + 400 * (1 - Math.cos(t)));
+      const w0 = performance.now();
+      context.map().centerZoom(ll, 17 + 1.0 * Math.sin(2 * t));
+      work.push(performance.now() - w0);
+      if (frame <= total) return requestAnimationFrame(step);
+      const s = dts.slice().sort((a, b) => a - b);
+      const mean = s.reduce((a, b) => a + b, 0) / s.length;
+      const res = {
+        frames: s.length,
+        mean_ms: +mean.toFixed(3),
+        p95_ms: +s[Math.floor(s.length * 0.95)].toFixed(3),
+        worst_ms: +s[s.length - 1].toFixed(3),
+        fps: +(1000 / mean).toFixed(1),
+        sync_work_mean_ms: +(work.reduce((a, b) => a + b, 0) / work.length).toFixed(3),
+        entities: Object.keys(context.graph().base().entities).length,
+      };
+      context.map().centerZoom([START.lon, START.lat], START.zoom);
+      out.textContent = 'iD 2.42.3 benchmark\n' + JSON.stringify(res, null, 1);
+      window.benchResult = res;
+      window.benchFrames = dts.map(v => +v.toFixed(2));
+      resolve(res);
+    }
+    requestAnimationFrame(step);
+  });
+};
+
+// iD hides points, buildings and so on by itself when there are too many on
+// screen. Brisk always draws everything, so turn that off: with every Map
+// Feature on, nothing is hidden.
+window.showAll = function () {
+  const f = context.features();
+  f.isHidden = f.isHiddenFeature = f.isHiddenPreset = f.isHiddenChild = () => false;
+  f.autoHidden = () => false;
+};
+
+// Same as BRISK_BENCH_TRAVEL=1 brisk --bench: pan east by the clock at z17,
+// 250 Mercator metres a second for 30 s, into areas not loaded yet.
+window.runTravel = function (start = { lon: -1.8990, lat: 52.4800 }, secs = 30, speed = 250) {
+  return new Promise(resolve => {
+    const c0 = project(start.lon, start.lat);
+    const dts = [];
+    let t0 = null, last = null;
+    function step(now) {
+      if (t0 === null) t0 = now; else dts.push(now - last);
+      last = now;
+      const s = Math.min((now - t0) / 1000, secs);
+      context.map().centerZoom(unproject(c0[0] + speed * s, c0[1]), 17);
+      if (s < secs || dts.length < 1) return requestAnimationFrame(step);
+      const d = dts.slice().sort((a, b) => a - b);
+      const mean = d.reduce((a, b) => a + b, 0) / d.length;
+      const res = {
+        frames: d.length,
+        mean_ms: +mean.toFixed(3),
+        p95_ms: +d[Math.floor(d.length * 0.95)].toFixed(3),
+        worst_ms: +d[d.length - 1].toFixed(3),
+        over_33ms: d.filter(v => v > 33).length,
+        entities: Object.keys(context.graph().base().entities).length,
+      };
+      window.benchResult = res;
+      window.benchFrames = dts.map(v => +v.toFixed(2));
+      out.textContent = 'iD 2.42.3 travel\n' + JSON.stringify(res, null, 1);
+      resolve(res);
+    }
+    requestAnimationFrame(step);
+  });
+};
+
+// Show the same area and imagery as brisk.
+context.map().centerZoom([START.lon, START.lat], START.zoom);
+setTimeout(() => {
+  try { context.background().baseLayerSource(context.background().findSource('EsriWorldImagery')); } catch (e) {}
+  out.textContent = 'ready — run window.runBench()';
+}, 1500);
+</script>
+</body>
+</html>

@@ -1,0 +1,29 @@
+# The on-demand data proxy in a container, on the openstreetmap-website
+# compose project's network. Start it once and Docker keeps it running:
+#
+#   docker compose -f docker/osm-ondemand/compose.yaml up -d --build
+#
+# It listens on http://localhost:3001 and forwards to the `web` container.
+name: osm-ondemand
+
+services:
+  proxy:
+    build:
+      context: ../../scripts
+      dockerfile: ../docker/osm-ondemand/Dockerfile
+    container_name: osm-ondemand
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3001:3001"
+    environment:
+      TZ: ${TZ:-Europe/London}
+    volumes:
+      - ${OSM_ONDEMAND_DIR:-${HOME}/osm-test-server/ondemand}:/data
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - osm
+
+networks:
+  osm:
+    name: openstreetmap-website_default
+    external: true

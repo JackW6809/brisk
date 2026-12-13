@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.brisk</string>
+<key>CFBundleName</key><string>Brisk</string>
+<key>NSLocationUsageDescription</key><string>Brisk shows your location on the map when you press the location button.</string>
+<key>NSLocationWhenInUseUsageDescription</key><string>Brisk shows your location on the map when you press the location button.</string>
+</dict></plist>
