@@ -35,6 +35,11 @@ fn cardinal(v: &str) -> Option<f64> {
     Some(d)
 }
 
+/// Has a tag [`directions`] reads? A quick test before working them out.
+pub fn has_direction_tags(tags: &Tags) -> bool {
+    tags.keys().any(|k| k == "direction" || k.to_ascii_lowercase().ends_with(":direction") || k == "stop" || k == "traffic_sign:forward" || k == "traffic_sign:backward")
+}
+
 /// The directions node `id` (tagged `tags`, on `parents`) faces. As in iD,
 /// `forward` faces traffic coming along the way (toward the node before it)
 /// and `backward` the other way; an all-way stop where highways meet faces

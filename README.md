@@ -17,7 +17,7 @@ If you've used [iD](https://www.openstreetmap.org/edit?editor=id), you already k
 - **Edit like iD:** add points, lines and areas; split, merge, square, circularize, straighten, rotate and more; undo everything.
 - **iD's presets and fields**, with taginfo suggestions, an opening-hours editor and a clickable turn-restriction diagram.
 - **Safe saving:** conflicts are merged for you, issues are checked before upload, and unsaved edits survive a crash.
-- **Imagery and photos:** Bing, Esri and your own sources with offsets, plus Panoramax and Mapillary street-level photos.
+- **Imagery and photos:** Bing, Esri and your own sources (added in the Background pane) with offsets, plus Panoramax and Mapillary street-level photos.
 - **QA layers:** OpenStreetMap notes and Osmose issues, right on the map.
 
 See **[all features](docs/features.md)** for the full tour.

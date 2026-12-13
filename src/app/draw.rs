@@ -53,13 +53,20 @@ impl App {
                 }
                 continue;
             }
-            let pts: Vec<Pos2> = pin.iter().map(|q| s + *q).collect();
-            painter.add(egui::Shape::convex_polygon(pts, Color32::WHITE, Stroke::new(1.0_f32, Color32::from_gray(0x44))));
+            // As in iD, a point that faces a direction is drawn from z18 as
+            // a vertex: an icon circle on the node, with its view cones.
+            let c = if self.point_as_vertex(id) {
+                painter.circle(s, 8.0, Color32::WHITE, Stroke::new(1.0_f32, Color32::from_gray(0x66)));
+                s
+            } else {
+                let pts: Vec<Pos2> = pin.iter().map(|q| s + *q).collect();
+                painter.add(egui::Shape::convex_polygon(pts, Color32::WHITE, Stroke::new(1.0_f32, Color32::from_gray(0x44))));
+                s + egui::vec2(0.5, -14.0)
+            };
             let node_tags = self.store.cur.nodes.get(&id).map(|n| &n.tags);
             // A sign that shows a number (a speed sign) shows it, in place of
             // an icon.
             if let Some(speed) = node_tags.and_then(|t| dataset.as_ref()?.sign_text(t)) {
-                let c = s + egui::vec2(0.5, -14.0);
                 painter.circle(c, 7.5, Color32::WHITE, Stroke::new(2.0_f32, Color32::from_rgb(0xd0, 0x20, 0x20)));
                 let size = if speed.len() > 2 { 7.5 } else { 9.0 };
                 painter.text(c + egui::vec2(0.0, 0.5), egui::Align2::CENTER_CENTER, speed, egui::FontId::proportional(size), Color32::BLACK);
@@ -72,7 +79,7 @@ impl App {
                 (None, _) => preset_icon,
             };
             if let Some(t) = icon.and_then(|icon| self.icons.get(ctx, &self.presets, &icon)) {
-                painter.image(t.id(), Rect::from_center_size(s + egui::vec2(0.5, -14.0), egui::vec2(12.0, 12.0)), full_uv, ink);
+                painter.image(t.id(), Rect::from_center_size(c, egui::vec2(12.0, 12.0)), full_uv, ink);
             }
         }
         // House numbers: white with a dark halo, up and to the right of the dot.
@@ -90,17 +97,23 @@ impl App {
 
     /// iD's view cones: a see-through wedge for each way a pin or icon
     /// vertex faces (`direction`, `*:direction`, `forward` / `backward`
-    /// along its road), drawn under the markers. A vertex's cone starts at
-    /// the edge of its icon circle; a pin's keeps the full standoff.
+    /// along its road), drawn under the markers from z18, as in iD. Points
+    /// that face a direction are drawn as vertices there (see
+    /// [`App::point_as_vertex`]), so every cone comes out from under an
+    /// icon circle.
     fn draw_view_cones(&self, painter: &egui::Painter, rect: Rect, shown: Rect) {
         use crate::osm::direction::{directions, Look};
-        let vertices = (self.cam.zoom >= 17.0).then_some(&self.icon_vertices).into_iter().flatten().map(|(id, _)| (*id, VERTEX_CONE_INSET));
-        let pins = self.pois.iter().map(|(id, _)| *id).filter(|id| !self.stack_hides(*id)).map(|id| (id, 0.0));
-        let fill = Color32::from_black_alpha(90);
-        let stroke = Stroke::new(1.0_f32, Color32::from_white_alpha(190));
-        for (id, inset) in vertices.chain(pins) {
+        if self.cam.zoom < VIEW_CONE_MIN_ZOOM {
+            return;
+        }
+        let vertices = self.icon_vertices.iter().map(|(id, _)| *id);
+        let points = self.pois.iter().map(|(id, _)| *id).filter(|id| !self.stack_hides(*id) && self.point_as_vertex(*id));
+        let fill = Color32::from_rgba_unmultiplied(0x33, 0x33, 0x33, 191);
+        let stroke = Stroke::new(0.75_f32, Color32::from_rgba_unmultiplied(0xff, 0xff, 0xff, 191));
+        let cone = view_cone();
+        for id in vertices.chain(points) {
             let Some(n) = self.store.cur.nodes.get(&id) else { continue };
-            if self.is_dot_point(&n.tags) || !n.tags.iter().any(|(k, _)| k == "direction" || k.ends_with(":direction") || k == "stop" || k == "traffic_sign:forward" || k == "traffic_sign:backward") {
+            if !crate::osm::direction::has_direction_tags(&n.tags) {
                 continue;
             }
             let s = self.cam.to_screen(project(n.lon, n.lat), rect);
@@ -121,7 +134,7 @@ impl App {
                     }
                 };
                 let (sin, cos) = deg.to_radians().sin_cos();
-                let pts: Vec<Pos2> = view_cone(inset).iter().map(|q| s + egui::vec2(q.x * cos - q.y * sin, q.x * sin + q.y * cos)).collect();
+                let pts: Vec<Pos2> = cone.iter().map(|q| s + egui::vec2(q.x * cos - q.y * sin, q.x * sin + q.y * cos)).collect();
                 painter.add(egui::Shape::convex_polygon(pts, fill, stroke));
             }
         }
@@ -332,15 +345,16 @@ impl App {
                 painter.circle(p, r, Color32::WHITE, Stroke::new(1.5_f32, Color32::from_gray(30)));
             }
         }
-        if let Some(ERef { kind: Kind::Node, id }) = self.selected.filter(|r| !self.is_pin(r.id)) {
+        if let Some(ERef { kind: Kind::Node, id }) = self.selected.filter(|r| !self.is_pin(r.id) && !self.point_as_vertex(r.id)) {
             if let Some(p) = self.node_world(id) {
                 let s = self.cam.to_screen(p, rect);
                 painter.circle(s, 6.0_f32, Color32::WHITE, Stroke::new(1.5_f32, Color32::from_gray(30)));
             }
         }
-        // A hovered vertex shows its point under the glow, as in iD.
+        // A hovered vertex shows its point under the glow, as in iD (not a
+        // point drawn as an icon circle, which would hide its icon).
         if let Some(Hit::Node(id)) = self.hover {
-            if self.selected != Some(ERef::node(id)) && !self.is_pin(id) {
+            if self.selected != Some(ERef::node(id)) && !self.is_pin(id) && !self.point_as_vertex(id) {
                 if let Some(p) = self.node_world(id) {
                     let s = self.cam.to_screen(p, rect);
                     painter.circle(s, 5.0_f32, Color32::WHITE, Stroke::new(1.5_f32, Color32::from_gray(30)));
@@ -386,22 +400,23 @@ pub(super) fn pin_outline() -> Vec<egui::Vec2> {
     out
 }
 
-/// How far (px) a vertex's cone is pulled toward its node: the inner edge
-/// then sits at the 8 px radius of the vertex icon circle, as in iD.
-const VERTEX_CONE_INSET: f32 = 6.0;
+/// iD shows view cones from z18.
+pub(super) const VIEW_CONE_MIN_ZOOM: f64 = 18.0;
 
-/// iD's view cone facing north (up) from a node at 0,0: "M 6,9 C 8,8.4
-/// 8,8.4 10,9 L 16,-2 C 12,-5 4,-5 0,-2 z" moved by -8,-23, with the short
-/// inner edge straight so the outline stays convex. `inset` slides the
-/// whole wedge that many px toward the node (shape and size unchanged).
-fn view_cone(inset: f32) -> Vec<egui::Vec2> {
-    let mut out = vec![egui::vec2(-2.0, -14.0 + inset), egui::vec2(2.0, -14.0 + inset)];
-    let c = [[8.0_f32, -25.0], [4.0, -28.0], [-4.0, -28.0], [-8.0, -25.0]];
-    for i in 0..=8 {
+/// iD's view cone, facing north (up) from a node at 0,0: its viewfield
+/// marker "M 6,14 C 8,13.4 8,13.4 10,14 L 16,3 C 12,0 4,0 0,3 z" (a 16 px
+/// box with the node at 8,16), drawn 24 px across, so it starts 3 px out,
+/// under the icon circle, and reaches 24 px. The short inner edge is
+/// straight so the outline stays convex.
+fn view_cone() -> Vec<egui::Vec2> {
+    let at = |x: f32, y: f32| egui::vec2((x - 8.0) * 1.5, (y - 16.0) * 1.5);
+    let mut out = vec![at(6.0, 14.0), at(10.0, 14.0), at(16.0, 3.0)];
+    let c = [[16.0_f32, 3.0], [12.0, 0.0], [4.0, 0.0], [0.0, 3.0]];
+    for i in 1..=8 {
         let t = i as f32 / 8.0;
         let u = 1.0 - t;
         let w = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
-        out.push(egui::vec2((0..4).map(|k| w[k] * c[k][0]).sum(), inset + (0..4).map(|k| w[k] * c[k][1]).sum::<f32>()));
+        out.push(at((0..4).map(|k| w[k] * c[k][0]).sum(), (0..4).map(|k| w[k] * c[k][1]).sum()));
     }
     out
 }

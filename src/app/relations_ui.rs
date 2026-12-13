@@ -24,7 +24,7 @@ impl App {
     /// A node member as iD lists it: its preset ("Maximum Speed
     /// Sign", "Point"), then its name if it has one.
     fn node_member_label(&self, n: &crate::osm::Node) -> String {
-        let geom = if self.is_pin(n.id) { crate::presets::Geom::Point } else { crate::presets::Geom::Vertex };
+        let geom = if self.is_pin(n.id) || self.point_as_vertex(n.id) { crate::presets::Geom::Point } else { crate::presets::Geom::Vertex };
         let preset = self
             .presets
             .match_tags(&n.tags, geom)

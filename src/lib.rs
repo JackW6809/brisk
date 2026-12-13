@@ -90,6 +90,7 @@ pub mod features;
 pub mod fonts;
 pub mod cookie_session;
 pub mod custom_data;
+pub mod custom_imagery;
 pub mod datefmt;
 pub mod dataset;
 pub mod geo;

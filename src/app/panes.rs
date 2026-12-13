@@ -223,21 +223,17 @@ impl App {
 
     fn pane_background(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("Imagery").strong());
-        for i in 0..self.tiles.sources.len() {
-            let name = self.tiles.sources[i].name.clone();
-            ui.radio_value(&mut self.tiles.source, i, name);
-        }
+        self.imagery_list_ui(ui);
+        self.custom_imagery_ui(ui);
         ui.add_space(8.0);
         ui.label(RichText::new("Imagery opacity").strong());
         ui.add(egui::Slider::new(&mut self.tiles.opacity, 0.0..=1.0).show_value(false));
         ui.add_space(8.0);
         self.imagery_offset_ui(ui);
         ui.add_space(8.0);
-        let mut took = false;
-        self.with_plugins(|p, app| took = took || p.pane_section(PaneSection::Background, app, ui));
-        if !took {
-            ui.small(format!("Add more imagery in {} (see the README).", crate::config_file_text("imagery.json")));
-        }
+        self.with_plugins(|p, app| {
+            p.pane_section(PaneSection::Background, app, ui);
+        });
     }
 
     /// Sign in / sign out for the current server.

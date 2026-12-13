@@ -11,6 +11,7 @@ use crate::tiles::Tiles;
 
 mod account;
 mod bench;
+mod custom_imagery_ui;
 mod custom_ui;
 mod delete_ui;
 mod draw;
@@ -450,6 +451,8 @@ pub struct App {
     pub(crate) glow_from: f64,
     /// Custom map data (GPX, GeoJSON or KML) from the Map data pane.
     pub(crate) custom: custom_ui::CustomLayer,
+    /// The form that adds or changes the user's own imagery.
+    pub(crate) imagery_form: custom_imagery_ui::ImageryForm,
     /// OpenStreetMap notes and Osmose issues (OSM only).
     pub(crate) qa: qa_ui::QaLayers,
     pub(crate) photos: photos_ui::Photos,
@@ -623,6 +626,7 @@ impl App {
             fake_right_click: None,
             glow_from: 0.0,
             custom: custom_ui::CustomLayer::default(),
+            imagery_form: Default::default(),
             qa: Default::default(),
             photos: photos_ui::Photos::default(),
             located: false,
@@ -1253,17 +1257,39 @@ impl App {
                 let p = project(n.lon, n.lat);
                 let dx = (w[0] - p[0]) * s;
                 let up = (w[1] - p[1]) * s;
+                // Drawn as an icon circle on the node (see `point_as_vertex`).
+                if self.point_as_vertex(*id) {
+                    let d2 = dx * dx + up * up;
+                    return (d2 <= 9.0 * 9.0).then_some((*id, d2));
+                }
                 (dx.abs() <= 9.0 && (-2.0..=25.0).contains(&up)).then_some((*id, dx * dx + (up - 15.5) * (up - 15.5)))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(id, _)| id)
     }
 
-    /// Drawn as a pin (a POI point, not an Address Point dot)?
+    /// Drawn as a pin (a POI point, not an Address Point dot, nor one drawn
+    /// as a vertex because it faces a direction)?
     pub(super) fn is_pin(&self, id: Id) -> bool {
         self.cam.zoom >= 16.0
             && self.pois.iter().any(|(p, _)| *p == id)
             && self.store.cur.nodes.get(&id).is_some_and(|n| !self.is_dot_point(&n.tags))
+            && !self.point_as_vertex(id)
+    }
+
+    /// A point (not on a way) that faces a direction: from z18 iD draws it
+    /// as a vertex, an icon circle on the node with its view cones, not a
+    /// pin.
+    pub(super) fn point_as_vertex(&self, id: Id) -> bool {
+        if self.cam.zoom < draw::VIEW_CONE_MIN_ZOOM {
+            return false;
+        }
+        let Some(n) = self.store.cur.nodes.get(&id) else { return false };
+        // Only a standalone point: a node on a way is a vertex already.
+        if !self.store.parent_ways(id).is_empty() || !crate::osm::direction::has_direction_tags(&n.tags) || self.is_dot_point(&n.tags) {
+            return false;
+        }
+        !crate::osm::direction::directions(id, &n.tags, &[]).is_empty()
     }
 
     /// Points the data's plugin draws as a small dot with a label (address

@@ -39,7 +39,9 @@ Each server needs an OAuth 2 client ID from an app you register on that server. 
 
 ## Imagery (`imagery.json`)
 
-To add your own sources, list them in `~/.config/brisk/imagery.json`. Templates use iD's placeholders: `{z} {x} {y}`, `{-y}`, `{u}` (Bing quadkey) and `{switch:a,b,c}`.
+The easy way: open the Background pane (B), press **Add custom imagery…**, and enter a name, a tile URL and a max zoom. Brisk checks the URL (it must be http or https, with `{z}`, `{x}` and `{y}` or `{-y}`, or `{u}`), saves it and lists it with the built-in imagery. Pencil and bin buttons next to your own imagery change or delete it; deleting the imagery in use goes back to Bing Maps Aerial. An imagery offset follows a rename and is dropped on delete.
+
+The pane saves to `~/.config/brisk/imagery.json`, and you can edit that file yourself too (Brisk won't overwrite a file it can't read). Templates use iD's placeholders: `{z} {x} {y}`, `{-y}`, `{u}` (Bing quadkey) and `{switch:a,b,c}`.
 
 ```json
 [{"name": "Example pool", "url": "https://s{switch:1,2,3,4,5,6,7}.example.com/{z}/{x}/{y}.jpg", "max_zoom": 20}]

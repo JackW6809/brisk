@@ -29,7 +29,9 @@ impl App {
             for (id, _) in &self.pois {
                 if let Some(n) = self.store.cur.nodes.get(id) {
                     let p = self.cam.to_screen(project(n.lon, n.lat), rect);
-                    if rect.contains(p) {
+                    if rect.contains(p) && self.point_as_vertex(*id) {
+                        placed.push(Rect::from_center_size(p, egui::vec2(16.0, 16.0)));
+                    } else if rect.contains(p) {
                         placed.push(Rect::from_min_max(p - egui::vec2(9.0, 26.0), p + egui::vec2(9.0, 1.0)));
                     }
                 }
