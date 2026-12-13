@@ -67,9 +67,16 @@ PLIST
 # permissions (location) and lets Brisk read its sign-ins in the Keychain
 # without asking again after every rebuild. BRISK_SIGN_IDENTITY picks
 # another identity; without one the app is signed ad hoc, and macOS asks
-# again after each build.
+# again after each build. A Developer ID identity (named or found by its
+# SHA-1 hash) signs for notarisation; see below.
 IDENTITY=${BRISK_SIGN_IDENTITY:-$(security find-identity -v -p codesigning 2>/dev/null | awk '/"Apple Development: / { print $2; exit }')}
-if [ -n "$IDENTITY" ]; then
+# A Developer ID identity (for apps given to other people) also turns on the
+# hardened runtime and a secure timestamp, which notarisation requires.
+if [ -n "$IDENTITY" ] && security find-identity -v -p codesigning 2>/dev/null |
+    grep -F "$IDENTITY" | grep -q '"Developer ID Application: '; then
+  codesign --force --deep --options runtime --timestamp \
+    --entitlements assets/macos/Brisk.entitlements -s "$IDENTITY" "$APP"
+elif [ -n "$IDENTITY" ]; then
   codesign --force --deep -s "$IDENTITY" "$APP"
 else
   echo "No Apple Development certificate: signing ad hoc (macOS will ask for Keychain access after each build)" >&2

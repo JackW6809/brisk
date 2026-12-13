@@ -90,15 +90,92 @@ jobs:
         with:
           targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
+      # With the signing secrets set, the app is signed with a Developer ID
+      # certificate and notarised by Apple, so it opens without a warning.
+      # Without them it is signed ad hoc, as a local build without a
+      # certificate is.
+      - name: Load the Developer ID certificate
+        if: runner.os == 'macOS'
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: |
+          count=0
+          for v in MACOS_CERT_P12 MACOS_CERT_PASSWORD NOTARY_KEY_P8 NOTARY_KEY_ID NOTARY_ISSUER_ID; do
+            eval "[ -n \"\${$v}\" ]" && count=$((count + 1))
+          done
+          if [ "$count" -eq 0 ]; then
+            echo "::warning::No signing secrets: the macOS app is signed ad hoc and not notarised."
+            exit 0
+          fi
+          if [ "$count" -ne 5 ]; then
+            echo "::error::Only $count of the 5 signing secrets are set (MACOS_CERT_P12, MACOS_CERT_PASSWORD, NOTARY_KEY_P8, NOTARY_KEY_ID, NOTARY_ISSUER_ID)."
+            exit 1
+          fi
+          kc="$RUNNER_TEMP/signing.keychain-db"
+          kcpw=$(uuidgen)
+          security create-keychain -p "$kcpw" "$kc"
+          security set-keychain-settings -lut 21600 "$kc"
+          security unlock-keychain -p "$kcpw" "$kc"
+          printf '%s' "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$kc" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kcpw" "$kc" >/dev/null
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          id=$(security find-identity -v -p codesigning "$kc" | awk '/"Developer ID Application: / { print $2; exit }')
+          if [ -z "$id" ]; then
+            echo "::error::MACOS_CERT_P12 holds no Developer ID Application certificate with its private key."
+            exit 1
+          fi
+          echo "BRISK_SIGN_IDENTITY=$id" >> "$GITHUB_ENV"
+          echo "NOTARISE=1" >> "$GITHUB_ENV"
+
       - name: Build macOS app (Apple silicon and Intel)
         if: runner.os == 'macOS'
         env:
           BRISK_TARGETS: aarch64-apple-darwin x86_64-apple-darwin
+        run: sh scripts/bundle_macos.sh
+
+      - name: Notarise the macOS app
+        if: runner.os == 'macOS' && env.NOTARISE == '1'
+        env:
+          NOTARY_KEY_P8: ${{ secrets.NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
         run: |
-          sh scripts/bundle_macos.sh
+          key="$RUNNER_TEMP/notary.p8"
+          printf '%s' "$NOTARY_KEY_P8" | base64 --decode > "$key"
+          ditto -c -k --keepParent target/release/Brisk.app "$RUNNER_TEMP/notarise.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/notarise.zip" \
+            --key "$key" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" \
+            --wait --timeout 30m --output-format json > "$RUNNER_TEMP/notary.json" || true
+          cat "$RUNNER_TEMP/notary.json"
+          sub=$(plutil -extract id raw "$RUNNER_TEMP/notary.json" 2>/dev/null || true)
+          status=$(plutil -extract status raw "$RUNNER_TEMP/notary.json" 2>/dev/null || true)
+          if [ "$status" != "Accepted" ]; then
+            [ -n "$sub" ] && xcrun notarytool log "$sub" \
+              --key "$key" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" || true
+            rm -f "$key"
+            echo "::error::Notarisation failed (status: ${status:-none})."
+            exit 1
+          fi
+          rm -f "$key"
+          xcrun stapler staple target/release/Brisk.app
+          spctl --assess --type execute -vv target/release/Brisk.app
+
+      - name: Zip the macOS app
+        if: runner.os == 'macOS'
+        run: |
           out="Brisk-$TAG-macos-universal.zip"
           ditto -c -k --keepParent target/release/Brisk.app "$out"
           echo "ASSET=$out" >> "$GITHUB_ENV"
+
+      - name: Remove the signing keychain
+        if: always() && runner.os == 'macOS'
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
 
       - name: Build Windows exe
         if: runner.os == 'Windows'
@@ -145,18 +222,25 @@ jobs:
           TAG: ${{ needs.prepare.outputs.tag }}
           DRAFT: ${{ inputs.draft }}
           PRERELEASE: ${{ inputs.prerelease }}
+          NOTARISED: ${{ secrets.NOTARY_KEY_ID != '' }}
         run: |
           cd dist
           sha256sum * > SHA256SUMS.txt
           cat > notes.md <<'NOTES'
           ## Downloads
 
-          - **macOS** (Apple silicon and Intel): unzip and move `Brisk.app` to Applications. The app isn't notarised, so the first time, right-click it and choose **Open**.
+          MACOS_LINE
           - **Windows** (64-bit): unzip and run `brisk.exe`. SmartScreen may warn that the app is unrecognised: choose **More info**, then **Run anyway**.
           - **Linux** (x86_64): untar and run `./brisk`. It needs Vulkan or OpenGL drivers.
 
           `SHA256SUMS.txt` lists the checksum of each download.
           NOTES
+          if [ "$NOTARISED" = "true" ]; then
+            mac='- **macOS** (Apple silicon and Intel): unzip and move `Brisk.app` to Applications. It is signed and notarised by Apple.'
+          else
+            mac='- **macOS** (Apple silicon and Intel): unzip and move `Brisk.app` to Applications. The app isn'"'"'t notarised: the first time you open it, macOS blocks it; then choose **Open Anyway** in System Settings → Privacy & Security.'
+          fi
+          awk -v line="$mac" '$0 == "MACOS_LINE" { print line; next } { print }' notes.md > notes.tmp && mv notes.tmp notes.md
           flags=""
           [ "$DRAFT" = "true" ] && flags="$flags --draft"
           [ "$PRERELEASE" = "true" ] && flags="$flags --prerelease"
