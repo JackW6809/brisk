@@ -38,6 +38,8 @@ pub struct SavedSession {
     pub lock_geometry: Option<bool>,
     /// The side-panel pane that was open.
     pub pane: Option<String>,
+    /// The side panel's width, once the user has dragged it.
+    pub side_width: Option<f32>,
     /// Custom map data: the file path or URL, and whether it is shown.
     pub custom_data: Option<String>,
     pub custom_data_show: Option<bool>,
@@ -150,6 +152,7 @@ impl App {
             self.issue_scope = crate::validate::Scope::Everything;
         }
         self.with_plugins(|p, app| p.load_session(app, s));
+        self.side_width = s.side_width.filter(|w| w.is_finite() && *w >= 100.0 && *w <= 4000.0);
         if let Some(p) = s.pane.as_deref().and_then(pane_from) {
             self.pane = p;
             self.rail_open = true;
@@ -197,6 +200,7 @@ impl App {
             check_all: Some(self.issue_scope == crate::validate::Scope::Everything),
             lock_geometry: Some(self.geometry_locked),
             pane: if demo && matches!(self.pane, Pane::Plugin(_)) { previous.pane.clone() } else { Some(pane_name(self.pane).to_string()) },
+            side_width: self.side_width.map(|w| w.round()),
             custom_data: self.custom.source.clone(),
             custom_data_show: Some(self.custom.show),
             notes_layer: Some(self.qa.notes_on),
@@ -241,6 +245,22 @@ mod tests {
         assert_eq!(back, s);
         let old: SavedSession = serde_json::from_str(r#"{"view":[-2.4,52.6,17.0]}"#).unwrap();
         assert!(old.recent_presets_osm.is_empty() && old.plugin_values.is_empty());
+    }
+
+    #[test]
+    fn side_width_defaults_follow_the_window() {
+        assert_eq!(side_panel_default(600.0), 240.0);
+        assert_eq!(side_panel_default(1020.0), 340.0);
+        assert_eq!(side_panel_default(3000.0), 400.0);
+    }
+
+    #[test]
+    fn side_width_round_trips_and_old_files_load() {
+        let s = SavedSession { side_width: Some(333.0), ..Default::default() };
+        let back: SavedSession = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.side_width, Some(333.0));
+        let old: SavedSession = serde_json::from_str(r#"{"view":[-2.4,52.6,17.0]}"#).unwrap();
+        assert_eq!(old.side_width, None);
     }
 
     #[test]

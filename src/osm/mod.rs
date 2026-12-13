@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod backend;
+pub mod direction;
 pub mod history;
 pub mod merge;
 pub mod model;

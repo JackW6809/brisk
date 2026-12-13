@@ -52,11 +52,25 @@ impl<V> CookieState<V> {
     }
 }
 
-/// Runs a sign-in helper through `/bin/sh -c`, in `dir` and with `envs`
+/// Runs a sign-in helper through `/bin/sh -c` (Windows: `cmd /C`), in `dir` and with `envs`
 /// added, and collects its output. `what` completes "could not run ...".
 pub fn run_helper(cmd: &str, dir: Option<&str>, envs: &[(&str, &str)], limit: Duration, what: &str) -> Result<std::process::Output> {
-    let mut c = std::process::Command::new("/bin/sh");
-    c.arg("-c").arg(cmd);
+    #[cfg(windows)]
+    let mut c = {
+        use std::os::windows::process::CommandExt;
+        let mut c = std::process::Command::new("cmd");
+        // The command goes through as typed: cmd has its own quoting rules,
+        // which Rust's argument quoting would break. CREATE_NO_WINDOW keeps
+        // a console from flashing up.
+        c.raw_arg("/C").raw_arg(cmd).creation_flags(0x0800_0000);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut c = {
+        let mut c = std::process::Command::new("/bin/sh");
+        c.arg("-c").arg(cmd);
+        c
+    };
     if let Some(d) = dir {
         c.current_dir(d);
     }

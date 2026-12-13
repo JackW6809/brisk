@@ -7,6 +7,7 @@ impl App {
     /// Road names along the longest on-screen segment of each named way
     /// (zoom 16.5+), skipping any that would overlap one already placed.
     pub(super) fn draw_labels(&self, painter: &egui::Painter, rect: Rect) {
+        *self.label_space.borrow_mut() = Placed::default();
         if self.cam.zoom < 16.5 {
             return;
         }
@@ -216,13 +217,17 @@ impl App {
             // Some data cuts roads into short pieces: one sign per speed every
             // ~150 points is enough, or the map fills with repeats.
             let mut shown_at: Vec<(Pos2, String)> = Vec::new();
-            let mut ways: Vec<_> = self.store.cur.ways.values().collect();
-            ways.sort_by_key(|w| (-style::way_style(&w.tags).rank, w.id));
-            for w in ways {
-                if w.id >= 0 && !self.features.way_shown(w.id, &w.tags, w.is_closed()) {
-                    continue;
-                }
-                let Some((fwd, back)) = self.plugins.iter().find_map(|p| p.road_signs(&w.tags)) else { continue };
+            // Only the ways in view: every loaded way each frame grows
+            // slower the longer the map is panned.
+            let mut ways: Vec<_> = self
+                .ways_in_view(rect, 0.0)
+                .iter()
+                .filter_map(|id| self.store.cur.ways.get(id))
+                .filter(|w| w.id < 0 || self.features.way_shown(w.id, &w.tags, w.is_closed()))
+                .filter_map(|w| self.plugins.iter().find_map(|p| p.road_signs(&w.tags)).map(|s| (w, s)))
+                .collect();
+            ways.sort_by_key(|(w, _)| (-style::way_style(&w.tags).rank, w.id));
+            for (w, (fwd, back)) in ways {
                 let pts = self.way_screen(w.id, rect);
                 if !Rect::from_points(&pts).intersects(rect) {
                     continue;
@@ -358,6 +363,13 @@ impl App {
         }
         add_time(5, ms_since(t_places));
         self.label_times.set(times.get());
+        *self.label_space.borrow_mut() = placed;
+    }
+
+    /// Whether a box on screen meets a label drawn this frame (or a pin or
+    /// control labels keep off), so a plugin's marks can keep clear of them.
+    pub fn label_overlaps(&self, r: Rect) -> bool {
+        self.label_space.borrow().intersects(r)
     }
 }
 

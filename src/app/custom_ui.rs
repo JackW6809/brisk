@@ -245,22 +245,23 @@ impl App {
         ui.small("You can also drop a .gpx, .geojson or .kml file on the map. It is shown only, never uploaded.");
     }
 
-    /// The macOS file picker, off the UI thread.
+    /// The system's file picker, off the UI thread.
     fn pick_custom_file(&mut self, ctx: &egui::Context) {
         self.custom.picking = true;
         // Tagged with the number now: a load or Remove after this wins.
         let (tx, ctx, gen) = (self.custom.tx.clone(), ctx.clone(), self.custom.gen);
         std::thread::spawn(move || {
-            let script = "POSIX path of (choose file with prompt \"Open custom map data (GPX, GeoJSON or KML)\")";
-            let r = std::process::Command::new("/usr/bin/osascript").arg("-e").arg(script).output();
-            let (source, result) = match r {
-                Ok(o) if o.status.success() => {
-                    let path = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let picked = crate::filedialog::open_file(
+                "Open custom map data (GPX, GeoJSON or KML)",
+                &[("Map data", &["gpx", "geojson", "json", "kml"])],
+            );
+            let (source, result) = match picked {
+                Some(p) => {
+                    let path = p.to_string_lossy().to_string();
                     let result = read_source(&path).and_then(|b| custom_data::parse(&display_name(&path), &b).map_err(|e| format!("{e:#}")));
                     (path, Some(result))
                 }
-                Ok(_) => (String::new(), None),
-                Err(e) => (String::new(), Some(Err(format!("Could not open the file picker: {e}")))),
+                None => (String::new(), None),
             };
             let _ = tx.send(Loaded { gen, source, picked: true, fit: true, result });
             crate::pacing::wake(&ctx);

@@ -12,6 +12,7 @@ use crate::tiles::Tiles;
 mod account;
 mod bench;
 mod custom_ui;
+mod delete_ui;
 mod draw;
 mod imagery_offset_ui;
 mod info_ui;
@@ -30,6 +31,7 @@ mod right_angle;
 mod saved_edits;
 mod select_similar;
 mod session;
+mod stacks_ui;
 pub use session::SavedSession;
 mod toolbar;
 mod tools;
@@ -164,7 +166,73 @@ pub struct Options {
 pub(crate) struct BuildJob {
     rev: u64,
     origin: [f64; 2],
-    handle: std::thread::JoinHandle<(Geometry, LabelCache, f32)>,
+    handle: std::thread::JoinHandle<Built>,
+}
+
+/// A map build done on a worker: everything that looks at all the loaded
+/// data, so the UI thread only swaps it in.
+pub(crate) struct Built {
+    geo: Geometry,
+    labels: LabelCache,
+    ms: f32,
+    index: SpatialIndex,
+    points: PointScan,
+}
+
+/// What the points pass finds in the data (see [`scan_points`]).
+pub(crate) struct PointScan {
+    stacks: crate::stacks::Stacks,
+    /// Named areas: id, centroid, area; biggest first.
+    area_labels: Vec<(Id, [f64; 2], f64)>,
+    /// Shown tagged nodes: id, and true for a point (not on a way).
+    tagged: Vec<(Id, bool)>,
+}
+
+/// The stacks, named areas and shown tagged nodes of the data: a pure
+/// function of it and the feature filter, so it can run on a worker.
+fn scan_points(store: &crate::osm::Store, features: &crate::features::Filter) -> PointScan {
+    let mut area_labels = Vec::new();
+    for w in store.cur.ways.values() {
+        if !w.is_closed() || !w.tags.contains_key("name") || !style::is_area(&w.tags) || (w.id >= 0 && !features.way_shown(w.id, &w.tags, true)) {
+            continue;
+        }
+        let pts: Vec<[f64; 2]> = w.nodes.iter().filter_map(|n| store.cur.nodes.get(n)).map(|n| project(n.lon, n.lat)).collect();
+        if let Some((c, a)) = polygon_centroid(&pts) {
+            area_labels.push((w.id, c, a));
+        }
+    }
+    // Biggest first, so they win label space.
+    area_labels.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let mut tagged = Vec::new();
+    for n in store.cur.nodes.values() {
+        if n.tags.is_empty() {
+            continue;
+        }
+        let parents = store.parent_ways(n.id);
+        if parents.is_empty() {
+            if n.id < 0 || features.point_shown(&n.tags) {
+                tagged.push((n.id, true));
+            }
+        } else if (n.id < 0 || features.point_shown(&n.tags))
+            && parents.iter().any(|w| {
+                // A road-node icon needs Points on and one of its ways shown
+                // (iD keeps them with the road; Brisk lets Points hide them).
+                store.cur.ways.get(w).is_none_or(|w| w.id < 0 || features.way_shown(w.id, &w.tags, w.is_closed()))
+            })
+        {
+            tagged.push((n.id, false));
+        }
+    }
+    PointScan { stacks: stacks_ui::stacks_of(store, features), area_labels, tagged }
+}
+
+/// The side panel's smallest width, in points.
+const SIDE_MIN: f32 = 200.0;
+
+/// The side panel's width before the user drags it: a third of the window,
+/// from 240 to 400 points.
+fn side_panel_default(window_width: f32) -> f32 {
+    (window_width / 3.0).clamp(240.0, 400.0)
 }
 
 /// Milliseconds since `t`.
@@ -224,6 +292,9 @@ pub struct App {
     pub(crate) area_labels: Vec<(Id, [f64; 2], f64)>,
     /// Tagged vertices whose preset has an icon (drawn at z17+).
     pub(crate) icon_vertices: Vec<(Id, u32)>,
+    /// Points on the same spot, found when the map is rebuilt.
+    pub(crate) stacks: crate::stacks::Stacks,
+    pub(crate) stack_ui: stacks_ui::StackUi,
     /// The presets of the current server.
     pub presets: crate::presets::Presets,
     /// Which preset set `presets` is (`osm`, or a plugin's dataset by its
@@ -250,6 +321,8 @@ pub struct App {
     /// The Shift-drag lasso being drawn.
     pub(crate) lasso: Option<lasso::Lasso>,
     pub(crate) hover: Option<Hit>,
+    /// `--pane stack`: open the first stack's panel once there is one.
+    shot_stack: bool,
     pub(crate) pointer_world: Option<[f64; 2]>,
     pub(crate) drag: Option<Drag>,
     /// Lock Geometry: dragging on the map never moves a
@@ -303,10 +376,23 @@ pub struct App {
     pub(crate) label_cache: std::cell::RefCell<Option<LabelCache>>,
     /// How long this frame's label cache rebuild took (0 if none), for profiling.
     pub(crate) label_build_ms: std::cell::Cell<f32>,
+    /// Each way's Mercator box (min x, min y, max x, max y), for the store
+    /// revision it was worked out at: lets the road signs look only at the
+    /// ways in view instead of every loaded way each frame.
+    pub(crate) way_boxes: std::cell::RefCell<(Option<u64>, Vec<(Id, [f64; 4])>)>,
     /// This frame's time in each `labels::LABEL_STEPS` sub-step, for profiling.
     pub(crate) label_times: std::cell::Cell<[f32; labels::LABEL_STEPS.len()]>,
+    /// The boxes this frame's labels took (and the pins and controls they
+    /// kept off), for plugins drawing over them to keep clear.
+    label_space: std::cell::RefCell<labels::Placed>,
     /// A map build running on a worker while data loads.
     pub(crate) build_job: Option<BuildJob>,
+    /// Tiles that came in while a map build was reading the data: merging
+    /// then would copy all of it, so they wait for the build to finish.
+    held_tiles: Vec<((u32, u32), Graph, u128)>,
+    /// The undo and redo lengths when the pointer index was last rebuilt
+    /// here: a change means an edit, which rebuilds it at once.
+    index_history: (usize, usize),
     /// The last worker build was already out of date: build the rest on a worker too.
     pub(crate) build_again: bool,
     /// Undo and redo depths at the last build on this thread.
@@ -342,10 +428,19 @@ pub struct App {
     pub(crate) open_server_menu: bool,
     /// The left panel is unfolded (icon rail, option C).
     pub rail_open: bool,
+    /// The side panel's width once the user has dragged it (saved with the
+    /// session); until then it follows the window (see `side_panel_default`).
+    pub side_width: Option<f32>,
+    /// The default width last put on the panel while `side_width` is unset.
+    side_asked: Option<f32>,
     /// Selection and pane last frame, to unfold or fold the panel on change.
     pub rail_prev: (Option<ERef>, Pane),
     /// The right-click menu, when open.
     pub(crate) menu: Option<menu_ui::Menu>,
+    /// A delete waiting for the user's answer (see delete_ui).
+    pub(crate) delete_ask: Option<delete_ui::DeleteAsk>,
+    /// Set while a delete the user has answered runs, so it isn't asked again.
+    pub(crate) delete_asked: bool,
     /// --pane menu: open the right-click menu on the --pick target (screenshots).
     pub(crate) menu_on_pick: bool,
     /// Screenshot runs: a real right-click (press and release) to send at
@@ -373,6 +468,15 @@ pub struct App {
     /// The store revision the issues were last worked out for; set to
     /// `u64::MAX` to check again.
     pub issues_rev: u64,
+    /// The camera (centre, zoom) last frame and when it last changed: the
+    /// checks wait for the map to be still, so panning over new data stays
+    /// smooth (they look at every loaded feature).
+    view_moved: ([f64; 2], f64, Instant),
+    /// Preset matches of unedited loaded nodes, by (id, version, as a
+    /// point), for the presets' country and size they were made with:
+    /// loaded data doesn't change, and matching every tagged node after
+    /// each map build grew slow with lots loaded.
+    point_matches: (Option<&'static str>, usize, HashMap<(Id, u32, bool), Option<u32>>),
     pub(crate) issue_scope: crate::validate::Scope,
     /// The issue last clicked in the Issues pane, ringed on the map.
     pub(crate) focus_issue: Option<[f64; 2]>,
@@ -457,6 +561,8 @@ impl App {
             pois: Vec::new(),
             area_labels: Vec::new(),
             icon_vertices: Vec::new(),
+            stacks: Default::default(),
+            stack_ui: Default::default(),
             presets: crate::presets::Presets::load(),
             icons: Default::default(),
             segs_rev: u64::MAX,
@@ -497,7 +603,10 @@ impl App {
                 _ => plugin_pane.map_or(Pane::Start, Pane::Plugin),
             },
             open_server_menu: opts.pane.as_deref() == Some("servers"),
+            shot_stack: opts.pane.as_deref() == Some("stack"),
             rail_open: opts.pane.as_deref().is_some_and(|p| !matches!(p, "servers" | "menu" | "original")),
+            side_width: None,
+            side_asked: None,
             rail_prev: (None, Pane::Start),
             search: String::new(),
             places: Default::default(),
@@ -506,6 +615,8 @@ impl App {
             locator: None,
             map_rect: Rect::NOTHING,
             menu: None,
+            delete_ask: None,
+            delete_asked: false,
             original: None,
             original_on_load: opts.pane.as_deref() == Some("original"),
             menu_on_pick: opts.pane.as_deref() == Some("menu"),
@@ -519,6 +630,8 @@ impl App {
             issues: Vec::new(),
             save_issues: Vec::new(),
             issues_rev: u64::MAX,
+            view_moved: ([0.0; 2], 0.0, Instant::now()),
+            point_matches: Default::default(),
             issue_scope: if opts.check_all { crate::validate::Scope::Everything } else { crate::validate::Scope::Edited },
             focus_issue: None,
             role_buf: HashMap::new(),
@@ -551,8 +664,12 @@ impl App {
             frame_steps: Vec::new(),
             label_cache: Default::default(),
             label_build_ms: Default::default(),
+            way_boxes: Default::default(),
             label_times: Default::default(),
+            label_space: Default::default(),
             build_job: None,
+            held_tiles: Vec::new(),
+            index_history: (0, 0),
             build_again: false,
             built_history: (0, 0),
             last_frame: Instant::now(),
@@ -727,10 +844,27 @@ impl App {
         }
     }
 
+    /// Merges a loaded tile into the data.
+    fn merge_tile(&mut self, tile: (u32, u32), g: Graph, ms: u128) {
+        if self.origin.is_none() {
+            self.origin = Some(self.cam.center);
+        }
+        if let Some(real) = self.original.as_mut() {
+            real.merge_loaded(g.clone());
+        }
+        let n = self.store.merge_loaded(g);
+        self.loaded.insert(tile, TileLoad::Done);
+        self.tile_retry.remove(&tile);
+        self.status = format!("Loaded tile {tile:?}: {n} new entities in {ms} ms");
+    }
+
     fn reset_data(&mut self) {
         // A move in progress is put back before the store is cleared or swapped.
         self.finish_move(false);
+        // A delete still waiting for its answer was about the old data.
+        self.delete_ask = None;
         self.gen += 1;
+        self.held_tiles.clear();
         // Keep the last address placed: its temporary node goes with the store.
         // An address whose point was undone is dropped first, then what's
         // left is no longer tied to a node.
@@ -745,6 +879,7 @@ impl App {
         self.kept.store_cleared();
         // A worker's build is of the old data, and revisions can repeat.
         self.build_job = None;
+        self.index = SpatialIndex::default();
         self.loaded.clear();
         self.tile_retry.clear();
         self.deselect();
@@ -752,6 +887,20 @@ impl App {
         self.drag = None;
         self.mode = Mode::Browse;
         self.inspector.reset();
+        // Stacks are of the old data too.
+        self.stacks = Default::default();
+        self.stack_ui = Default::default();
+    }
+
+    /// Reads the map data again with the server's current settings (a
+    /// plugin may have changed what it asks for), keeping the view. Refused,
+    /// returning false, while there are edits.
+    pub fn reload_tiles(&mut self) -> bool {
+        if self.dirty() {
+            return false;
+        }
+        self.reset_data();
+        true
     }
 
     /// Reloads the map data from the server, keeping the view. Refused
@@ -770,6 +919,11 @@ impl App {
     }
 
     fn poll_messages(&mut self) {
+        if self.build_job.is_none() {
+            for (tile, g, ms) in std::mem::take(&mut self.held_tiles) {
+                self.merge_tile(tile, g, ms);
+            }
+        }
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Msg::Loaded { gen, tile, result, ms } => {
@@ -777,18 +931,10 @@ impl App {
                         continue;
                     }
                     match result {
-                        Ok(g) => {
-                            if self.origin.is_none() {
-                                self.origin = Some(self.cam.center);
-                            }
-                            if let Some(real) = self.original.as_mut() {
-                                real.merge_loaded(g.clone());
-                            }
-                            let n = self.store.merge_loaded(g);
-                            self.loaded.insert(tile, TileLoad::Done);
-                            self.tile_retry.remove(&tile);
-                            self.status = format!("Loaded tile {tile:?}: {n} new entities in {ms} ms");
-                        }
+                        // The build's snapshot shares the data, so a merge
+                        // now would copy all of it: wait for the build.
+                        Ok(g) if self.build_job.is_some() => self.held_tiles.push((tile, g, ms)),
+                        Ok(g) => self.merge_tile(tile, g, ms),
                         Err(e) => {
                             let tries = self.tile_retry.get(&tile).map_or(0, |(n, _)| *n) + 1;
                             match retry_delay(&e, tries) {
@@ -935,6 +1081,68 @@ impl App {
 
     /// Has data loaded all around this point (Mercator metres)? Checks that
     /// follow the road network only trust what's well inside loaded tiles.
+    /// Runs the checks over the loaded data: the issues list and the
+    /// issues that block Save.
+    pub(super) fn run_checks(&mut self) {
+        // A plugin may check its own data in place of the editor's checks.
+        let run = |app: &Self, scope| {
+            app.plugins.iter().find_map(|p| p.validate(app, scope)).unwrap_or_else(|| crate::validate::validate(&app.store, scope))
+        };
+        self.issues = run(self, self.issue_scope);
+        if self.dataset().is_none_or(|d| d.outdated_tags()) {
+            self.add_outdated_issues();
+        }
+        // What the plugins add (warnings on edited ways, so they reach
+        // the Save list through the edited-feature pass).
+        let extra: Vec<crate::validate::Issue> = self.plugins.iter().flat_map(|p| p.extra_issues(self)).collect();
+        self.issues.extend(extra);
+        self.save_issues = if self.issue_scope == crate::validate::Scope::Edited {
+            self.issues.clone()
+        } else {
+            // Errors an edit causes on an untouched neighbour (e.g. a
+            // graveyard on the approach road) must still block Save, so
+            // use the edited-scope run, plus anything else listed on an
+            // edited feature (outdated tags).
+            let mut v = run(self, crate::validate::Scope::Edited);
+            let edited: std::collections::HashSet<ERef> = self.store.diff().iter().map(|c| c.entity.eref()).collect();
+            for i in &self.issues {
+                if edited.contains(&i.entity) && !v.iter().any(|o| o.entity == i.entity && o.kind == i.kind) {
+                    v.push(i.clone());
+                }
+            }
+            v
+        };
+        self.issues_rev = self.store.revision;
+    }
+
+    /// The ways whose box meets the map view (`rect`, plus `margin` points),
+    /// from boxes kept per store revision: for drawing that would otherwise
+    /// look at every loaded way each frame.
+    pub fn ways_in_view(&self, rect: Rect, margin: f32) -> Vec<Id> {
+        let mut boxes = self.way_boxes.borrow_mut();
+        if boxes.0 != Some(self.store.revision) {
+            let list = self
+                .store
+                .cur
+                .ways
+                .values()
+                .filter_map(|w| {
+                    let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+                    for p in w.nodes.iter().filter_map(|n| self.node_world(*n)) {
+                        b = [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])];
+                    }
+                    (b[0] <= b[2]).then_some((w.id, b))
+                })
+                .collect();
+            *boxes = (Some(self.store.revision), list);
+        }
+        let r = rect.expand(margin);
+        let tl = self.cam.to_world(r.left_top(), rect);
+        let br = self.cam.to_world(r.right_bottom(), rect);
+        let (x0, x1, y0, y1) = (tl[0].min(br[0]), tl[0].max(br[0]), tl[1].min(br[1]), tl[1].max(br[1]));
+        boxes.1.iter().filter(|(_, b)| b[0] <= x1 && b[2] >= x0 && b[1] <= y1 && b[3] >= y0).map(|(id, _)| *id).collect()
+    }
+
     pub fn loaded_around(&self, p: [f64; 2]) -> bool {
         // About 80 m on the ground at UK latitudes.
         const M: f64 = 130.0;
@@ -989,10 +1197,42 @@ impl App {
         if !self.node_shown(id) {
             return false;
         }
+        if self.only_reference(id) {
+            return false;
+        }
         if self.cam.zoom >= 18.0 || self.selected == Some(ERef::node(id)) || self.store.parent_ways(id).is_empty() {
             return true;
         }
         self.selected_way().is_some_and(|w| self.store.parent_ways(id).contains(&w))
+    }
+
+    /// A way the dataset draws for reference only (see
+    /// [`crate::dataset::Dataset::reference_only`]): it can't be selected,
+    /// and its nodes can't be picked or moved.
+    fn reference_way(&self, id: Id) -> bool {
+        let Some(d) = self.features.dataset() else { return false };
+        self.store.cur.ways.get(&id).is_some_and(|w| d.reference_only(&w.tags))
+    }
+
+    /// A node that is only a vertex of reference-only ways.
+    fn only_reference(&self, id: Id) -> bool {
+        if self.features.dataset().is_none() {
+            return false;
+        }
+        let pw = self.store.parent_ways(id);
+        !pw.is_empty() && pw.iter().all(|w| self.reference_way(*w))
+    }
+
+    /// A shown node that can be picked, selected or snapped to (not only a
+    /// vertex of reference-only ways).
+    pub(super) fn node_editable(&self, id: Id) -> bool {
+        self.node_shown(id) && !self.only_reference(id)
+    }
+
+    /// A shown way that can be picked, selected or snapped to (not drawn
+    /// for reference only).
+    pub(super) fn way_editable(&self, id: Id) -> bool {
+        self.way_shown(id) && !self.reference_way(id)
     }
 
     /// The POI pin under the pointer: pins stand above their point, so the
@@ -1007,7 +1247,7 @@ impl App {
             .iter()
             .filter_map(|(id, _)| {
                 let n = self.store.cur.nodes.get(id)?;
-                if !self.node_shown(*id) {
+                if self.is_dot_point(&n.tags) || !self.node_shown(*id) || self.stack_hides(*id) {
                     return None;
                 }
                 let p = project(n.lon, n.lat);
@@ -1044,10 +1284,10 @@ impl App {
             return Some(Hit::Node(id));
         }
         let tol = self.tol();
-        if let Some(n) = self.index.nearest_node(w, tol, |id| self.grabbable(id) && self.node_shown(id)) {
+        if let Some(n) = self.index.nearest_node(w, tol, |id| self.grabbable(id) && self.node_editable(id) && !self.stack_hides(id)) {
             return Some(Hit::Node(n));
         }
-        self.index.nearest_segment(&self.store, w, tol, |id| self.way_shown(id))
+        self.index.nearest_segment(&self.store, w, tol, |id| self.way_editable(id))
     }
 
     fn node_world(&self, id: Id) -> Option<[f64; 2]> {
@@ -1097,8 +1337,20 @@ impl App {
         if self.mode == Mode::Move {
             self.move_frame();
         }
-        if self.index.revision != self.store.revision && self.drag.is_none() && self.moving.is_none() {
+        // While data loads, map builds run on a worker and bring their own
+        // index, so loaded data waits for that; an edit (a new undo or redo
+        // step) rebuilds it here at once, so nothing gone stays pickable.
+        let history = (self.store.undo.len(), self.store.redo.len());
+        let edited = history != self.index_history;
+        if self.index.revision != self.store.revision
+            && self.drag.is_none()
+            && self.moving.is_none()
+            && (edited || (self.build_job.is_none() && self.segs_rev == self.store.revision))
+        {
+            let t = Instant::now();
+            self.index_history = history;
             self.index.rebuild(&self.store);
+            self.frame_steps.push(("index", ms_since(t)));
         }
         // A feature hidden by the Map features toggles can't stay selected
         // (iD drops it too), so nothing can move, delete or edit it.
@@ -1119,8 +1371,10 @@ impl App {
             // A plugin's marker sits on top of the map, so it takes the hover.
             let on_plugin = matches!(self.mode, Mode::Browse)
                 && pointer.is_some_and(|p| self.plugins.iter().any(|pl| pl.hover_hit(self, p, rect)));
-            self.hover = if on_plugin { None } else { self.pointer_world.and_then(|w| self.pick(w)) };
-            if on_plugin {
+            // So does a stack marker, which has its own hover look.
+            let on_stack = matches!(self.mode, Mode::Browse) && pointer.is_some_and(|p| self.stack_at(p, rect).is_some());
+            self.hover = if on_plugin || on_stack { None } else { self.pointer_world.and_then(|w| self.pick(w)) };
+            if on_plugin || on_stack {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
         }
@@ -1154,7 +1408,10 @@ impl App {
                 .unwrap_or_default();
             let w = self.cam.to_world(start, rect);
             let mut grabbed = false;
-            let on_note = self.plugins.iter().any(|p| p.marker_hit(self, start, rect));
+            // A selected stack member under the press is grabbed itself, not
+            // the stack or another member at the same spot.
+            let member = self.selected_member_at(w, start, rect).then(|| self.selected.map(|r| r.id)).flatten();
+            let on_note = self.plugins.iter().any(|p| p.marker_hit(self, start, rect)) || (self.stack_at(start, rect).is_some() && member.is_none());
             let lasso = self.lasso_begin(ctx, start, rect);
             // Like iD, nothing is dragged below zoom 16: there a drag always
             // pans, so panning a zoomed-out map can't move a node by accident.
@@ -1167,9 +1424,9 @@ impl App {
                         self.start_drag_geometry(id);
                         grabbed = true;
                     }
-                } else if let Some(id) = self
-                    .pin_at(w)
+                } else if let Some(id) = member
                     .filter(|id| self.draggable(*id))
+                    .or_else(|| self.pin_at(w).filter(|id| self.draggable(*id)))
                     .or_else(|| self.index.nearest_node(w, self.tol(), |id| self.draggable(id)))
                 {
                     let before = self.store.cur.nodes[&id].clone();
@@ -1249,6 +1506,8 @@ impl App {
             let pos = resp.interact_pointer_pos();
             if self.plugin_map_click(ClickSlot::Markers, ctx, pos, rect) {
                 // A plugin took the click (an item of its own, or picking a place).
+            } else if self.mode == Mode::Browse && self.stack_click(ctx, resp.interact_pointer_pos(), rect) {
+                // A stack marker: its features are listed in the side panel.
             } else if self.mode == Mode::Browse && self.photo_click(ctx, resp.interact_pointer_pos(), rect) {
                 // A street-level photo dot: shown in the photo viewer.
             } else if let Some((f, p)) = custom {
@@ -1336,6 +1595,7 @@ impl App {
                     }
                 } else {
                     if hit.is_none() {
+                        self.stack_close();
                         self.close_clicked_details();
                     }
                     self.set_selection(hit.into_iter().collect());
@@ -1346,17 +1606,7 @@ impl App {
             Mode::Move => self.finish_move(true),
             Mode::AddPoint if editing => {
                 let (lon, lat) = unproject(w);
-                let (tags, note) = self.next_address_tags();
-                let has_address = !tags.is_empty();
-                let id = self.store.add_node(lon, lat, tags);
-                self.last_added = Some((self.server, id));
-                self.selected = Some(ERef::node(id));
-                self.mode = Mode::Browse;
-                self.status = match (has_address, note) {
-                    (true, _) => "Point added with the next address: check it in the side panel".into(),
-                    (false, Some(why)) => format!("Point added: {why}"),
-                    (false, None) => "Point added: give it tags in the side panel".into(),
-                };
+                self.add_point_at(lon, lat);
             }
             Mode::DrawLine { way, last, area } if editing => {
                 let steps = self.store.undo.len();
@@ -1365,11 +1615,11 @@ impl App {
                 // Shift snaps a right angle to the previous segment (node and way snaps win).
                 let w = self.right_angle_snap(w, shift).map_or(w, |(p, _)| p);
                 let target = if let Some(id) = self.index.nearest_node(w, tol, |id| {
-                    self.node_shown(id) || way.is_some_and(|wy| self.store.parent_ways(id).contains(&wy))
+                    self.node_editable(id) || way.is_some_and(|wy| self.store.parent_ways(id).contains(&wy))
                 }) {
                     id
                 } else if let Some(Hit::Segment(hw, i, q)) =
-                    self.index.nearest_segment(&self.store, w, tol, |x| Some(x) != way && self.way_shown(x))
+                    self.index.nearest_segment(&self.store, w, tol, |x| Some(x) != way && self.way_editable(x))
                 {
                     let (lon, lat) = unproject(q);
                     match self.store.insert_node(hw, i as usize, lon, lat) {
@@ -1562,6 +1812,11 @@ impl App {
         self.drag = None;
         // A worker's build is of the other store, whose revisions can match this one's.
         self.build_job = None;
+        // So is the pointer index; and tiles held for the build go in now.
+        self.index = SpatialIndex::default();
+        for (tile, g, ms) in std::mem::take(&mut self.held_tiles) {
+            self.merge_tile(tile, g, ms);
+        }
         self.store.revision = self.store.revision.wrapping_add(1);
         self.segs_rev = u64::MAX;
         if self.selected.is_some_and(|r| self.store.cur.get(r).is_none()) {
@@ -1594,44 +1849,43 @@ impl App {
 
     /// The named areas, pins and vertex icons for the current data.
     fn refresh_points(&mut self) {
+        let scan = scan_points(&self.store, &self.features);
+        self.set_points(scan);
+    }
+
+    /// Puts in what [`scan_points`] found (here or on a worker), matching
+    /// the tagged nodes to presets (cached for unedited loaded nodes).
+    fn set_points(&mut self, scan: PointScan) {
         use crate::presets::Geom;
+        self.set_stacks(scan.stacks);
+        self.area_labels = scan.area_labels;
         self.pois.clear();
-        self.area_labels.clear();
-        for w in self.store.cur.ways.values() {
-            if !w.is_closed() || !w.tags.contains_key("name") || !style::is_area(&w.tags) || (w.id >= 0 && !self.features.way_shown(w.id, &w.tags, true)) {
-                continue;
-            }
-            let pts: Vec<[f64; 2]> = w.nodes.iter().filter_map(|n| self.store.cur.nodes.get(n)).map(|n| project(n.lon, n.lat)).collect();
-            if let Some((c, a)) = polygon_centroid(&pts) {
-                self.area_labels.push((w.id, c, a));
-            }
-        }
-        // Biggest first, so they win label space.
-        self.area_labels.sort_by(|a, b| b.2.total_cmp(&a.2));
         self.icon_vertices.clear();
-        for n in self.store.cur.nodes.values() {
-            if n.tags.is_empty() {
-                continue;
+        let mut cache = std::mem::take(&mut self.point_matches);
+        if (cache.0, cache.1) != (self.presets.country, self.presets.list.len()) {
+            cache = (self.presets.country, self.presets.list.len(), HashMap::new());
+        }
+        let edited: HashSet<Id> = self.store.diff().iter().filter(|c| matches!(c.entity.eref().kind, crate::osm::Kind::Node)).map(|c| c.entity.eref().id).collect();
+        let presets = &self.presets;
+        let mut matched = |n: &crate::osm::Node, geom: Geom| {
+            if n.id < 0 || edited.contains(&n.id) {
+                presets.match_tags(&n.tags, geom)
+            } else {
+                *cache.2.entry((n.id, n.version, geom == Geom::Point)).or_insert_with(|| presets.match_tags(&n.tags, geom))
             }
-            if self.store.parent_ways(n.id).is_empty() {
-                if n.id >= 0 && !self.features.point_shown(&n.tags) {
-                    continue;
-                }
-                self.pois.push((n.id, self.presets.match_tags(&n.tags, Geom::Point)));
-            } else if (n.id >= 0 && !self.features.point_shown(&n.tags))
-                || !self.store.parent_ways(n.id).iter().any(|w| {
-                    // A road-node icon needs Points on and one of its ways shown
-                    // (iD keeps them with the road; Brisk lets Points hide them).
-                    self.store.cur.ways.get(w).is_none_or(|w| w.id < 0 || self.features.way_shown(w.id, &w.tags, w.is_closed()))
-                })
-            {
-                continue;
-            } else if let Some(i) = self.presets.match_tags(&n.tags, Geom::Vertex) {
+        };
+        for (id, point) in scan.tagged {
+            // Found on a worker: the node may have gone since.
+            let Some(n) = self.store.cur.nodes.get(&id) else { continue };
+            if point {
+                self.pois.push((n.id, matched(n, Geom::Point)));
+            } else if let Some(i) = matched(n, Geom::Vertex) {
                 if self.presets.get(i).icon.is_some() {
                     self.icon_vertices.push((n.id, i));
                 }
             }
         }
+        self.point_matches = cache;
     }
 
     /// While areas are still loading, rebuild the map at most every 250 ms
@@ -1746,6 +2000,10 @@ impl App {
             if esc || enter {
                 self.finish_move(enter);
             }
+            return;
+        }
+        // While a delete waits for its answer, its window has the keys.
+        if self.delete_ask.is_some() {
             return;
         }
         if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::F))) {
@@ -2106,8 +2364,9 @@ impl App {
             if closed && ui.add_enabled(self.geometry_editable(), egui::Button::new("Circularize (O)")).clicked() {
                 self.circularize_selected();
             }
-            if ui.add_enabled(self.geometry_editable(), egui::Button::new("Delete")).clicked() {
+            if ui.add_enabled(self.geometry_editable(), egui::Button::new("Delete")).clicked() && !self.ask_delete(&[r], false) {
                 self.store.delete(r);
+                self.stack_after_delete(r);
                 self.deselect();
                 self.status = format!("Deleted {r}");
             }
@@ -2154,7 +2413,9 @@ impl eframe::App for App {
         // wait for a drawable.
         let prev_frame_ms = frame.info().cpu_usage.unwrap_or(0.0) * 1000.0;
         self.frame_steps.clear();
+        let t = Instant::now();
         self.with_plugins(|p, app| p.frame(app, ctx));
+        self.frame_steps.push(("plugins", ms_since(t)));
         self.save_session(ctx, false);
         if ctx.input(|i| i.viewport().close_requested()) {
             self.save_session(ctx, true);
@@ -2170,7 +2431,9 @@ impl eframe::App for App {
             self.frame_dts.pop_front();
         }
 
+        let t = Instant::now();
         self.poll_messages();
+        self.frame_steps.push(("poll", ms_since(t)));
 
         if self.drag.is_none() && self.moving.is_none() && self.drag_scope.take().is_some() {
             self.live_geo = None;
@@ -2179,15 +2442,29 @@ impl eframe::App for App {
         // A worker's map build (see below) that has finished.
         if self.build_job.as_ref().is_some_and(|j| j.handle.is_finished()) {
             let job = self.build_job.take().unwrap();
-            let (geo, mut labels, ms) = job.handle.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+            let Built { geo, mut labels, ms, index, points } = job.handle.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
             // Not if the map moved to other data or a drag split it meanwhile.
             if self.origin == Some(job.origin) && self.drag_scope.is_none() {
                 let t = Instant::now();
                 self.geo_gen += 1;
-                self.geo = Arc::new(geo);
+                // The old geometry is freed on another thread: with lots
+                // loaded that takes a while.
+                let old = std::mem::replace(&mut self.geo, Arc::new(geo));
+                std::thread::spawn(move || drop(old));
                 labels.key = self.geo_gen;
+                let t1 = Instant::now();
                 *self.label_cache.get_mut() = Some(labels);
-                self.refresh_points();
+                self.frame_steps.push(("lbl-swap", ms_since(t1)));
+                let t1 = Instant::now();
+                self.set_points(points);
+                self.frame_steps.push(("points", ms_since(t1)));
+                // Unless the index here is newer (an edit rebuilt it). A reset
+                // or a swap of the store clears both the index and the build,
+                // so revisions only grow between them.
+                if index.revision >= self.index.revision {
+                    let old = std::mem::replace(&mut self.index, index);
+                    std::thread::spawn(move || drop(old));
+                }
                 self.segs_rev = job.rev;
                 // Data that came in meanwhile (the last tiles) builds on a worker too.
                 self.build_again = job.rev != self.store.revision;
@@ -2219,20 +2496,31 @@ impl eframe::App for App {
                 // snapshot of the data, so the UI (and the loading spinner)
                 // keeps going. The old map shows until it's done.
                 self.last_build = Instant::now();
+                let t = Instant::now();
                 self.features.refresh_marks(&self.store.cur);
+                self.frame_steps.push(("marks", ms_since(t)));
+                let t = Instant::now();
                 let store = self.store.snapshot();
+                self.frame_steps.push(("snapshot", ms_since(t)));
                 let features = self.features.clone();
                 let ctx = ctx.clone();
                 let rev = self.store.revision;
                 let handle = std::thread::spawn(move || {
                     let t = Instant::now();
-                    let built = std::thread::scope(|s| {
+                    // Side by side: the job takes as long as the slowest.
+                    let (geo, labels, index, points) = std::thread::scope(|s| {
                         let labels = s.spawn(|| LabelCache::build(&store, &features, 0));
+                        let index = s.spawn(|| {
+                            let mut ix = SpatialIndex::default();
+                            ix.rebuild(&store);
+                            ix
+                        });
+                        let points = s.spawn(|| scan_points(&store, &features));
                         let geo = style::build(&store, origin, &features);
-                        (geo, labels.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+                        (geo, labels.join().unwrap_or_else(|e| std::panic::resume_unwind(e)), index.join().unwrap_or_else(|e| std::panic::resume_unwind(e)), points.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
                     });
                     crate::pacing::wake(&ctx);
-                    (built.0, built.1, ms_since(t))
+                    Built { geo, labels, ms: ms_since(t), index, points }
                 });
                 self.build_job = Some(BuildJob { rev, origin, handle });
             } else if self.segs_rev != self.store.revision {
@@ -2251,7 +2539,10 @@ impl eframe::App for App {
                     (geo, labels.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
                 });
                 self.geo_gen += 1;
-                self.geo = Arc::new(geo);
+                // The old geometry is freed on another thread: with lots
+                // loaded that takes a while.
+                let old = std::mem::replace(&mut self.geo, Arc::new(geo));
+                std::thread::spawn(move || drop(old));
                 labels.key = self.geo_gen;
                 *self.label_cache.get_mut() = Some(labels);
                 self.refresh_points();
@@ -2262,38 +2553,18 @@ impl eframe::App for App {
             }
         }
 
-        // Issues wait for the drag to end: a moving node changes nothing yet.
-        if self.issues_rev != self.store.revision && self.drag.is_none() && self.moving.is_none() {
+        // Issues wait for the drag to end (a moving node changes nothing
+        // yet) and for the map to be still for a moment.
+        if (self.cam.center, self.cam.zoom) != (self.view_moved.0, self.view_moved.1) {
+            self.view_moved = (self.cam.center, self.cam.zoom, Instant::now());
+        }
+        let still = self.view_moved.2.elapsed() >= CHECKS_SETTLE;
+        if self.issues_rev != self.store.revision && !still {
+            ctx.request_repaint_after(CHECKS_SETTLE.saturating_sub(self.view_moved.2.elapsed()));
+        }
+        if self.issues_rev != self.store.revision && still && self.drag.is_none() && self.moving.is_none() {
             let v0 = Instant::now();
-            // A plugin may check its own data in place of the editor's checks.
-            let run = |app: &Self, scope| {
-                app.plugins.iter().find_map(|p| p.validate(app, scope)).unwrap_or_else(|| crate::validate::validate(&app.store, scope))
-            };
-            self.issues = run(self, self.issue_scope);
-            if self.dataset().is_none_or(|d| d.outdated_tags()) {
-                self.add_outdated_issues();
-            }
-            // What the plugins add (warnings on edited ways, so they reach
-            // the Save list through the edited-feature pass).
-            let extra: Vec<crate::validate::Issue> = self.plugins.iter().flat_map(|p| p.extra_issues(self)).collect();
-            self.issues.extend(extra);
-            self.save_issues = if self.issue_scope == crate::validate::Scope::Edited {
-                self.issues.clone()
-            } else {
-                // Errors an edit causes on an untouched neighbour (e.g. a
-                // graveyard on the approach road) must still block Save, so
-                // use the edited-scope run, plus anything else listed on an
-                // edited feature (outdated tags).
-                let mut v = run(self, crate::validate::Scope::Edited);
-                let edited: std::collections::HashSet<ERef> = self.store.diff().iter().map(|c| c.entity.eref()).collect();
-                for i in &self.issues {
-                    if edited.contains(&i.entity) && !v.iter().any(|o| o.entity == i.entity && o.kind == i.kind) {
-                        v.push(i.clone());
-                    }
-                }
-                v
-            };
-            self.issues_rev = self.store.revision;
+            self.run_checks();
             self.frame_steps.push(("validate", ms_since(v0)));
         }
 
@@ -2312,6 +2583,7 @@ impl eframe::App for App {
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| self.status_bar(ui));
         // Panels go before the central map; "Load data in view" uses last frame's view.
         let last_view = self.view;
+        self.stack_from_check();
         self.sync_rail();
         let dark = ctx.style().visuals.dark_mode;
         egui::SidePanel::left("rail")
@@ -2320,13 +2592,39 @@ impl eframe::App for App {
             .frame(egui::Frame::new().fill(if dark { Color32::from_gray(22) } else { Color32::from_gray(228) }).inner_margin(egui::Margin::symmetric(6, 8)))
             .show(ctx, |ui| self.rail(ui));
         if self.rail_open {
-            egui::SidePanel::left("panel").resizable(true).default_width(340.0).min_width(300.0).show(ctx, |ui| {
+            let default = side_panel_default(ctx.screen_rect().width());
+            let mut panel = egui::SidePanel::left("panel").resizable(true).width_range(SIDE_MIN..=f32::INFINITY);
+            panel = match self.side_width {
+                Some(w) => panel.default_width(w),
+                // egui keeps the panel's last width and ignores default_width
+                // after the first frame, so a new default (the window was
+                // resized) is put on the panel for one frame.
+                None if self.side_asked != Some(default) => {
+                    self.side_asked = Some(default);
+                    panel.exact_width(default)
+                }
+                None => panel,
+            };
+            let panel = panel.show(ctx, |ui| {
+                // Content never widens the panel: it is laid out in a child
+                // the width of the panel and clipped to it.
+                let rect = ui.available_rect_before_wrap();
+                let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+                // A little wider than the content so outlines at its edge show whole.
+                inner.set_clip_rect(rect.expand(4.0).intersect(ui.clip_rect()));
                 let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
                 if let Some(y) = self.shot_scroll {
                     area = area.vertical_scroll_offset(y);
                 }
-                area.show(ui, |ui| self.side_panel(ui, last_view));
+                area.show(&mut inner, |ui| self.side_panel(ui, last_view));
+                ui.allocate_rect(rect, Sense::hover());
             });
+            // Dragging the edge makes the width the user's own: the panel is
+            // no longer the default width it was given.
+            let width = panel.response.rect.width();
+            if self.side_width.is_some() || self.side_asked.is_some_and(|a| (width - a).abs() > 1.0) {
+                self.side_width = Some(width);
+            }
         }
 
         let mut view = Rect::NOTHING;
@@ -2389,6 +2687,8 @@ impl eframe::App for App {
                 }
                 let s0 = Instant::now();
                 self.draw_pins(ctx, &painter, rect);
+                let over = if self.mode == Mode::Browse && self.drag.is_none() && !self.panning { resp.hover_pos() } else { None };
+                self.draw_stacks(&painter, rect, over);
                 self.frame_steps.push(("pins", ms_since(s0)));
                 let s0 = Instant::now();
                 self.draw_plugins(DrawSlot::OverPins, ctx, &painter, rect, resp.hover_pos());
@@ -2416,6 +2716,7 @@ impl eframe::App for App {
                 self.custom_window(ctx);
                 self.photos_window(ctx);
                 self.draw_menu(ctx);
+                self.delete_window(ctx);
                 self.draw_plugins(DrawSlot::OverMenu, ctx, &painter, rect, resp.hover_pos());
                 if self.cam.zoom < LOAD_ZOOM as f64 && self.auto_load {
                     painter.text(
@@ -2479,6 +2780,9 @@ impl eframe::App for App {
 
 
 /// Centroid and size of a closed polygon (Mercator metres).
+/// How long the map must be still before the checks run again.
+const CHECKS_SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
+
 /// Below this zoom a drag pans the map instead of moving nodes (iD's
 /// minimum editable zoom).
 const MIN_DRAG_ZOOM: f64 = 16.0;

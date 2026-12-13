@@ -112,20 +112,14 @@ pub fn geojson_text(store: &Store) -> String {
     serde_json::to_string_pretty(&geojson(store)).unwrap_or_default()
 }
 
-/// Asks for a file name with the macOS save dialog. None when cancelled
-/// (or where there is no dialog). `default_name` and `prompt` are fixed
-/// strings from the caller, never user data.
+/// Asks for a file name with the system's save dialog. None when
+/// cancelled (or where there is no dialog). Only files with the extension
+/// of `default_name` are offered.
 pub fn pick_save_path(prompt: &str, default_name: &str) -> Option<PathBuf> {
-    if !cfg!(target_os = "macos") {
-        return None;
-    }
-    let script = format!("POSIX path of (choose file name with prompt \"{prompt}\" default name \"{default_name}\")");
-    let out = std::process::Command::new("/usr/bin/osascript").arg("-e").arg(script).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!path.is_empty()).then(|| PathBuf::from(path))
+    let ext = Path::new(default_name).extension().and_then(|e| e.to_str()).unwrap_or("");
+    let exts = [ext];
+    let filters: &[crate::filedialog::Filter] = if ext.is_empty() { &[] } else { &[(&ext.to_uppercase(), &exts)] };
+    crate::filedialog::save_file(prompt, default_name, filters)
 }
 
 /// Writes `text` to `path`.

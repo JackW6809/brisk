@@ -1,7 +1,7 @@
 //! Dates and times the way this computer shows them: day/month order, the
 //! separator and the 12- or 24-hour clock come from the system's region
 //! settings (macOS: the region, "24-hour time" and any custom short date
-//! format; elsewhere LC_TIME / LANG). Typed dates are read in that format,
+//! format; Windows: the region; elsewhere LC_TIME / LANG). Typed dates are read in that format,
 //! and "YYYY-MM-DD HH:MM" is always understood too.
 
 use std::sync::OnceLock;
@@ -202,6 +202,12 @@ fn read_system() -> Style {
             return st;
         }
     }
+    #[cfg(windows)]
+    {
+        if let Some(locale) = windows_locale() {
+            return Style::for_locale(&locale);
+        }
+    }
     for k in ["LC_ALL", "LC_TIME", "LANG"] {
         if let Ok(v) = std::env::var(k) {
             if !v.is_empty() && v != "C" && v != "POSIX" {
@@ -210,6 +216,18 @@ fn read_system() -> Style {
         }
     }
     Style::ISO
+}
+
+/// The locale name of the Windows user ("en-GB", "de-DE").
+#[cfg(windows)]
+fn windows_locale() -> Option<String> {
+    use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
+    // LOCALE_NAME_MAX_LENGTH.
+    let mut buf = [0u16; 85];
+    // SAFETY: the buffer is as long as the length passed with it.
+    let n = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+    // The count includes the closing zero.
+    (n > 1).then(|| String::from_utf16_lossy(&buf[..n as usize - 1]))
 }
 
 // ------------------------------------------------------------ day counts

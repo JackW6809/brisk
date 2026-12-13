@@ -1,7 +1,7 @@
 //! Brisk — native OpenStreetMap editor.
 //!
 //! Usage:
-//!   brisk [--at lon,lat,zoom] [--server N] [--fresh] [--demo] [--bench [--vsync]] [--shot out.png]
+//!   brisk [--at lon,lat,zoom] [--server N] [--fresh] [--demo] [--fullscreen] [--bench [--vsync]] [--shot out.png]
 //!
 //! Without --at (and with no saved session) Brisk opens on the whole
 //! world at lon 0, lat 0; pan, search or use Show my location from there.
@@ -10,7 +10,7 @@
 //! plugin adds. The Map data pane turns it off again.
 //!
 //! Brisk reopens where you left off (server, view, window, imagery,
-//! overlays, map features), saved in ~/.config/brisk/session.json.
+//! overlays, map features), saved in session.json in the settings folder (~/.config/brisk).
 //! --fresh ignores it for one run; --shot and --bench never use it.
 //!   brisk selftest --at lon,lat   (edit → upload → read back, local server only)
 //!   brisk sign-in [--server N] [--no-browser]   (sign in from the terminal)
@@ -18,7 +18,7 @@
 //!   brisk seed --bbox min_lon,min_lat,max_lon,max_lat [--from URL]
 //!
 //! `seed` copies a real area (read-only from --from, default live OSM) into
-//! the first non-live server in ~/.config/brisk/servers.json.
+//! the first non-live server in servers.json (in the settings folder).
 
 use anyhow::{anyhow, bail, Result};
 use eframe::egui;
@@ -28,9 +28,22 @@ use crate::osm::api::{load_servers, Api, Server};
 use crate::plugin::{arg_value, floats, Plugin};
 
 
+/// A Windows build has no console of its own (so no black window opens
+/// beside the app). Started from a terminal, it joins that terminal, so
+/// the subcommands can print.
+fn attach_parent_console() {
+    #[cfg(windows)]
+    // SAFETY: a plain Win32 call with no pointers; it fails harmlessly
+    // when there is no parent console.
+    unsafe {
+        windows_sys::Win32::System::Console::AttachConsole(windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS);
+    }
+}
+
 /// Runs Brisk: the app, or one of its subcommands, depending on the
 /// command line. `plugins` are installed before anything reads servers.json.
 pub fn run(plugins: Vec<Box<dyn Plugin>>) -> Result<()> {
+    attach_parent_console();
     let mut plugins = plugins;
     let args: Vec<String> = std::env::args().skip(1).collect();
     // The plugins' server kinds are registered before anything reads
@@ -123,6 +136,9 @@ pub fn run(plugins: Vec<Box<dyn Plugin>>) -> Result<()> {
             if let Some(p) = window_pos {
                 v = v.with_position(p);
             }
+            if args.iter().any(|a| a == "--fullscreen") {
+                v = v.with_fullscreen(true);
+            }
             // The Dock/taskbar icon (made by scripts/make_icon.py).
             match eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
                 Ok(icon) => v.with_icon(std::sync::Arc::new(icon)),
@@ -199,7 +215,7 @@ fn run_seed(args: &[String]) -> Result<()> {
     let dst = load_servers()
         .into_iter()
         .find(|s| !s.live)
-        .ok_or_else(|| anyhow!("no non-live server in ~/.config/brisk/servers.json"))?;
+        .ok_or_else(|| anyhow!("no non-live server in {}", crate::config_file_text("servers.json")))?;
     println!("Seeding {} from {}", dst.url, src.server.url);
     let dst = Api::new(dst);
     crate::seed::seed(&src, &dst, (b[0], b[1], b[2], b[3]), &mut |m| println!("{m}"))

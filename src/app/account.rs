@@ -127,6 +127,15 @@ impl App {
             self.status = "Place or cancel the move (click, or Esc) before saving".into();
             return;
         }
+        // The checks wait for the map to be still: run them now if they are
+        // behind, so a save never goes out past an error they would find.
+        if self.issues_rev != self.store.revision {
+            self.run_checks();
+            if self.save_issues.iter().any(|i| i.blocks_upload()) {
+                self.status = "Fix the errors listed under Save before saving".into();
+                return;
+            }
+        }
         if let Some(conn) = self.api.backend.clone() {
             return self.start_plugin_save(conn, ctx);
         }

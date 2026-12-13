@@ -1,5 +1,5 @@
 //! Helpers for tests that drive a cookie session: a scratch directory, a
-//! fake HTTP server and a counting sign-in helper command.
+//! fake HTTP server and a counting sign-in helper command (Unix only).
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -25,6 +25,7 @@ pub fn scratch_dir(tag: &str) -> PathBuf {
 
 /// A shell command that appends a line to `counter` on every run and then
 /// prints `<head>run<N>` followed by `tail` (N = how many runs so far).
+#[cfg(unix)]
 pub fn counting_helper(counter: &std::path::Path, head: &str, tail: &str) -> String {
     let c = counter.display();
     format!("echo x >> {c}; printf '{head}run%s{tail}' \"$(wc -l < {c} | tr -d ' ')\"")
@@ -36,6 +37,7 @@ pub fn runs(counter: &std::path::Path) -> usize {
     std::fs::read_to_string(counter).map_or(0, |t| t.lines().count())
 }
 
+#[cfg(unix)]
 pub fn mode_of(path: &std::path::Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777

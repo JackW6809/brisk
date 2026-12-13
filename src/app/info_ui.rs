@@ -165,7 +165,7 @@ impl App {
                 if self.info.measure {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Measurement").strong());
-                        if ui.small_button("✕").on_hover_text("Close (⌘⇧M)").clicked() {
+                        if ui.small_button("✕").on_hover_text(format!("Close ({})", crate::keys("⌘⇧M"))).clicked() {
                             close.0 = true;
                         }
                     });
@@ -206,7 +206,7 @@ impl App {
                     }
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("History").strong());
-                        if ui.small_button("✕").on_hover_text("Close (⌘⇧H)").clicked() {
+                        if ui.small_button("✕").on_hover_text(format!("Close ({})", crate::keys("⌘⇧H"))).clicked() {
                             close.1 = true;
                         }
                     });

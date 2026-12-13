@@ -99,6 +99,30 @@ pub trait Dataset: Send + Sync {
         &[]
     }
 
+    /// True for a way drawn for reference only: it can't be selected or
+    /// moved, and its vertices aren't drawn.
+    fn reference_only(&self, _tags: &Tags) -> bool {
+        false
+    }
+
+    /// What a tagged node is when points are stacked (see
+    /// [`crate::stacks`]): an address point, a grade-separated crossing or
+    /// a point of interest.
+    fn stack_kind(&self, tags: &Tags) -> crate::stacks::Kind {
+        crate::stacks::default_kind(tags)
+    }
+
+    /// An address point's columns in the stack panel.
+    fn address_row(&self, tags: &Tags) -> crate::stacks::AddressRow {
+        crate::stacks::default_address_row(tags)
+    }
+
+    /// The line colour (0xRRGGBB) shown beside a group in the Map features
+    /// pane, for a group whose lines all draw in one colour.
+    fn group_swatch(&self, _key: &str) -> Option<u32> {
+        None
+    }
+
     /// Why a way can't be moved, if it can't.
     fn move_blocked(&self, _store: &Store, _way: &Way) -> Option<&'static str> {
         None

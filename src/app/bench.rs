@@ -60,12 +60,19 @@ impl App {
             }
         }
         b.frame += 1;
-        let done = if bench_travel() {
+        let done = if bench_pinch() {
+            // Zoom in and out at the start point by the clock, as a trackpad
+            // pinch would: z17 -> z18 -> z16 -> z17, PINCH_CYCLES times.
+            let secs = b.t0.elapsed().as_secs_f64().min(PINCH_PERIOD * PINCH_CYCLES);
+            self.cam.center = b.start.center;
+            self.cam.zoom = 17.0 + (secs / PINCH_PERIOD * std::f64::consts::TAU).sin();
+            b.frame > 1 && secs >= PINCH_PERIOD * PINCH_CYCLES
+        } else if bench_travel() {
             // Pan east by the clock, at z17, into areas not loaded yet.
-            let secs = b.t0.elapsed().as_secs_f64().min(TRAVEL_SECS);
+            let secs = b.t0.elapsed().as_secs_f64().min(travel_secs());
             self.cam.center = [b.start.center[0] + TRAVEL_SPEED * secs, b.start.center[1]];
             self.cam.zoom = 17.0;
-            b.frame > 1 && secs >= TRAVEL_SECS
+            b.frame > 1 && secs >= travel_secs()
         } else {
             // A loop around the start point, zooming between z16 and z18.
             let t = b.frame as f64 / b.total as f64 * std::f64::consts::TAU;
@@ -133,6 +140,10 @@ impl App {
             }
             self.cam = b.start;
             self.bench = None;
+            // What stopping costs: the checks over everything loaded.
+            let c0 = Instant::now();
+            self.run_checks();
+            println!("BENCH_CHECKS {:.1} ms over {} ways", c0.elapsed().as_secs_f64() * 1000.0, self.store.cur.ways.len());
             self.bench_result = Some(r);
             if self.exit_after_bench {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -168,11 +179,27 @@ fn bench_trace() -> bool {
 /// use. Matches `runTravel()` in bench/id_bench.html.
 pub(super) const TRAVEL_SECS: f64 = 30.0;
 
+/// TRAVEL_SECS, or BRISK_BENCH_TRAVEL_SECS: a longer run loads more data,
+/// for costs that grow with what is loaded.
+fn travel_secs() -> f64 {
+    std::env::var("BRISK_BENCH_TRAVEL_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(TRAVEL_SECS)
+}
+
 /// Mercator metres per second (about 150 m/s on the ground in the Midlands).
 pub(super) const TRAVEL_SPEED: f64 = 250.0;
 
 pub(super) fn bench_travel() -> bool {
     std::env::var_os("BRISK_BENCH_TRAVEL").is_some()
+}
+
+/// BRISK_BENCH_PINCH=1 with --bench: instead of the loop, zoom between z16
+/// and z18 at the start point by the clock (a 5 s sine, three times), like a
+/// trackpad pinch. Matches `runPinch()` in the iD comparison page.
+pub(super) const PINCH_PERIOD: f64 = 5.0;
+pub(super) const PINCH_CYCLES: f64 = 3.0;
+
+pub(super) fn bench_pinch() -> bool {
+    std::env::var_os("BRISK_BENCH_PINCH").is_some()
 }
 
 /// z16 tiles within about 2 km of a point (the benchmark loop plus its view).

@@ -45,7 +45,7 @@ impl App {
     pub fn toggle_pane(&mut self, pane: Pane) {
         // An open note or Osmose issue covers the panes: choosing a pane
         // closes it, and shows that pane rather than folding it away.
-        let qa_was_open = self.qa_dismiss();
+        let qa_was_open = self.qa_dismiss() | self.stack_dismiss();
         if !qa_was_open && self.rail_open && self.pane == pane && self.selected.is_none() && self.multi.is_empty() {
             self.pane = Pane::Start;
             self.rail_open = false;
@@ -80,6 +80,9 @@ impl App {
             return;
         }
         if self.qa_panel(ui) {
+            return;
+        }
+        if self.stack_panel(ui) {
             return;
         }
         // No Save pane where Save is hidden (a server switch or a restored
@@ -148,6 +151,12 @@ impl App {
                     if r.changed() {
                         self.features.set(g.key, on);
                         changed = true;
+                    }
+                    // The colour the dataset draws this group's lines in.
+                    if let Some(c) = self.features.dataset().and_then(|d| d.group_swatch(g.key)) {
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 10.0), egui::Sense::hover());
+                        let [r, gr, b] = [(c >> 16) as u8, (c >> 8) as u8, c as u8];
+                        ui.painter().line_segment([rect.left_center(), rect.right_center()], egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(r, gr, b)));
                     }
                 });
             }
@@ -227,7 +236,7 @@ impl App {
         let mut took = false;
         self.with_plugins(|p, app| took = took || p.pane_section(PaneSection::Background, app, ui));
         if !took {
-            ui.small("Add more imagery in ~/.config/brisk/imagery.json (see the README).");
+            ui.small(format!("Add more imagery in {} (see the README).", crate::config_file_text("imagery.json")));
         }
     }
 
@@ -263,7 +272,7 @@ impl App {
                     self.sign_out();
                 }
             } else {
-                ui.small("Using the token in ~/.config/brisk/servers.json.");
+                ui.small(format!("Using the token in {}.", crate::config_file_text("servers.json")));
             }
         } else if crate::osm::oauth::client_id(&s).is_some() {
             if let Some(w) = &self.whoami {
@@ -505,6 +514,11 @@ impl App {
         // With "Everything loaded" checked, errors on features you haven't
         // touched are listed in Issues but don't stop you saving: Save checks
         // the edit's own issues (save_issues).
+        // Up to date while this pane is open (the checks otherwise wait for
+        // the map to be still).
+        if self.issues_rev != self.store.revision && self.drag.is_none() && self.moving.is_none() {
+            self.run_checks();
+        }
         let blocking: Vec<String> = self.save_issues.iter().filter(|i| i.blocks_upload()).map(|i| i.message.clone()).collect();
         let warnings = self.save_issues.len() - blocking.len();
         if !blocking.is_empty() {
@@ -621,7 +635,7 @@ impl App {
         all.extend(extra.iter().filter(|r| !rows.iter().any(|(k, _)| *k == r.after)).map(|r| (r.keys, r.what)));
         for (i, (k, v)) in all.into_iter().enumerate() {
             let r = ui.horizontal(|ui| {
-                ui.add_sized([110.0, 18.0], egui::Label::new(RichText::new(k).strong()).truncate());
+                ui.add_sized([110.0, 18.0], egui::Label::new(RichText::new(crate::keys(k)).strong()).truncate());
                 ui.add(egui::Label::new(v).wrap());
             });
             if i % 2 == 0 {

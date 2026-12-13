@@ -182,7 +182,7 @@ impl App {
                 ui.add(img);
             }
             let te = egui::TextEdit::singleline(&mut self.search)
-                .hint_text("Search features (⌘F)")
+                .hint_text(format!("Search features ({})", crate::keys("⌘F")))
                 .frame(false)
                 .text_color(Color32::from_gray(20))
                 .desired_width(f32::INFINITY);

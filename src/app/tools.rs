@@ -316,7 +316,7 @@ impl App {
             tags.remove(*k);
         }
         self.copied = Some(vec![(pts, tags)]);
-        self.status = "Copied the road: ⌘V pastes it at the mouse".into();
+        self.status = format!("Copied the road: {} pastes it at the mouse", crate::keys("⌘V"));
     }
 
     /// ⌘V: pastes the copied roads at the mouse and starts moving them.
@@ -327,7 +327,7 @@ impl App {
         self.finish_drawing();
         let (Some(copied), Some(at)) = (self.copied.clone(), self.pointer_world) else {
             if self.copied.is_none() {
-                self.status = "Nothing copied yet (⌘C copies a selected road)".into();
+                self.status = format!("Nothing copied yet ({} copies a selected road)", crate::keys("⌘C"));
             }
             return;
         };

@@ -894,6 +894,114 @@ pub fn cycle_via(store: &mut Store, node: Id, from: &Leg, far: &FarLeg) -> Resul
     }
 }
 
+/// A road of the intersection, for drawing in the diagram.
+#[derive(Clone, Debug)]
+pub struct ContextWay {
+    pub way: Id,
+    /// Every node of the way, in node order, in ground metres east/north of
+    /// the junction.
+    pub points: Vec<[f64; 2]>,
+}
+
+/// The roads around a junction, as iD's restriction editor draws them.
+#[derive(Clone, Debug, Default)]
+pub struct Intersection {
+    pub ways: Vec<ContextWay>,
+    /// The key vertices (the junction and the nearby nodes where roads
+    /// meet), with their position in metres east/north of the junction.
+    pub vertices: Vec<(Id, [f64; 2])>,
+}
+
+/// iD's default for how far from the junction key vertices are looked for.
+pub const INTERSECTION_DIST: f64 = 30.0;
+
+/// Distance between two places on the sphere, in metres.
+fn sphere_dist(a: &Node, b: &Node) -> f64 {
+    let (la, lb) = (a.lat.to_radians(), b.lat.to_radians());
+    let h = ((lb - la) / 2.0).sin().powi(2) + la.cos() * lb.cos() * ((b.lon - a.lon).to_radians() / 2.0).sin().powi(2);
+    2.0 * 6_378_137.0 * h.sqrt().asin()
+}
+
+/// iD's `isRoad`: the roads a junction's intersection is made of.
+fn is_intersection_road(w: &Way) -> bool {
+    routable(&w.tags) && w.tags.get("highway").is_some_and(|h| h != "bus_guideway") && {
+        let mut n = w.nodes.clone();
+        n.sort_unstable();
+        n.dedup();
+        n.len() >= 2
+    }
+}
+
+/// The intersection around `node`, found as iD does: starting at the
+/// junction, each road through a vertex is part of it, and every node of
+/// those roads within `max_dist` metres of the junction that other roads
+/// also pass through is a key vertex to search on from. The ways are whole.
+pub fn intersection(store: &Store, node: Id, max_dist: f64) -> Intersection {
+    use std::collections::HashSet;
+    let mut out = Intersection::default();
+    let Some(start) = store.cur.nodes.get(&node) else { return out };
+    let origin = project(start.lon, start.lat);
+    let gf = ground_factor(start.lat);
+    let pos = |id: Id| {
+        store.cur.nodes.get(&id).map(|m| {
+            let p = project(m.lon, m.lat);
+            [(p[0] - origin[0]) * gf, (p[1] - origin[1]) * gf]
+        })
+    };
+    let road = |id: &Id| store.cur.ways.get(id).filter(|w| is_intersection_road(w));
+    let mut ways: Vec<Id> = Vec::new();
+    let mut seen_ways: HashSet<Id> = HashSet::new();
+    let mut vertices: Vec<Id> = Vec::new();
+    let mut queued: HashSet<Id> = HashSet::from([node]);
+    let mut check = vec![node];
+    while let Some(v) = check.pop() {
+        let mut parents: Vec<Id> = store.parent_ways(v).to_vec();
+        parents.sort_unstable();
+        parents.dedup();
+        let mut has_ways = false;
+        for wid in parents {
+            let Some(w) = road(&wid) else { continue };
+            if seen_ways.insert(wid) {
+                ways.push(wid);
+            }
+            has_ways = true;
+            for &nid in &w.nodes {
+                if nid == v || queued.contains(&nid) {
+                    continue;
+                }
+                let Some(m) = store.cur.nodes.get(&nid) else { continue };
+                if sphere_dist(m, start) > max_dist {
+                    continue;
+                }
+                // A key vertex also has another road, not yet seen, through it.
+                if store.parent_ways(nid).iter().any(|p| *p != wid && !seen_ways.contains(p) && road(p).is_some()) {
+                    queued.insert(nid);
+                    check.push(nid);
+                }
+            }
+        }
+        if has_ways && !vertices.contains(&v) {
+            vertices.push(v);
+        }
+    }
+    out.vertices = vertices.into_iter().filter_map(|v| Some((v, pos(v)?))).collect();
+    out.ways = ways
+        .into_iter()
+        .map(|w| ContextWay { way: w, points: store.cur.ways[&w].nodes.iter().filter_map(|n| pos(*n)).collect() })
+        .collect();
+    out
+}
+
+/// The part of a line within `radius` of the origin, plus one point either
+/// side, so a long way isn't drawn in full.
+pub fn trim_near(points: &[[f64; 2]], radius: f64) -> &[[f64; 2]] {
+    let near = |p: &[f64; 2]| p[0].hypot(p[1]) <= radius;
+    match (points.iter().position(near), points.iter().rposition(near)) {
+        (Some(lo), Some(hi)) => &points[lo.saturating_sub(1)..(hi + 2).min(points.len())],
+        _ => &[],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1537,5 +1645,44 @@ mod tests {
         put(&mut s, -52, "no_straight_on", vec![20], 23);
         assert_eq!(via_turn(&s, 1, &from, &east), Turn::Implied(-52));
         assert_eq!(via_turn(&s, 1, &from, &west), Turn::Implied(-52));
+    }
+
+    #[test]
+    fn intersection_follows_roads_to_nearby_junctions() {
+        // Way 14 runs on east from node 3 to far-off node 9, then way 15 to 10.
+        let mut s = crossroads(false);
+        let mut g = Graph::default();
+        for (id, lon) in [(9, 0.01), (10, 0.02)] {
+            g.put(Entity::Node(Node { id, version: 1, lon, lat: 52.0, tags: Tags::new() }));
+        }
+        let road = tags(&[("highway", "residential")]);
+        g.put(Entity::Way(Way { id: 14, version: 1, nodes: vec![3, 9], tags: road.clone() }));
+        g.put(Entity::Way(Way { id: 15, version: 1, nodes: vec![9, 10], tags: road }));
+        g.put(Entity::Way(Way { id: 16, version: 1, nodes: vec![2, 5], tags: tags(&[("building", "yes")]) }));
+        s.merge_loaded(g);
+        let x = intersection(&s, 1, INTERSECTION_DIST);
+        let mut ids: Vec<Id> = x.ways.iter().map(|w| w.way).collect();
+        ids.sort_unstable();
+        // Roads only, not the footway or building; node 3 (34 m away) is
+        // too far to be a key vertex, so way 14 is only the road through 1.
+        assert_eq!(ids, vec![10, 11, 12]);
+        assert_eq!(x.vertices.len(), 1);
+        // A wider search reaches node 3, where way 14 joins: whole.
+        let wide = intersection(&s, 1, 50.0);
+        let mut ids: Vec<Id> = wide.ways.iter().map(|w| w.way).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![10, 11, 12, 14]);
+        assert_eq!(wide.vertices.len(), 2);
+        let far = wide.ways.iter().find(|w| w.way == 14).unwrap();
+        assert_eq!(far.points.len(), 2);
+        assert!(far.points[1][0] > 500.0);
+        assert!(intersection(&s, 99, 50.0).ways.is_empty());
+    }
+
+    #[test]
+    fn trim_keeps_the_part_near_the_origin() {
+        let line = [[-500.0, 0.0], [-100.0, 0.0], [-5.0, 0.0], [5.0, 0.0], [100.0, 0.0], [500.0, 0.0]];
+        assert_eq!(trim_near(&line, 10.0), &line[1..5]);
+        assert!(trim_near(&line[..2], 10.0).is_empty());
     }
 }

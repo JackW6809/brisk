@@ -149,10 +149,10 @@ impl App {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             // Prev / Next map view.
-            for (back, glyph, tip) in [(true, "◀", "Previous map view (⌘←)"), (false, "▶", "Next map view (⌘→)")] {
+            for (back, glyph, tip) in [(true, "◀", format!("Previous map view ({})", crate::keys("⌘←"))), (false, "▶", format!("Next map view ({})", crate::keys("⌘→")))] {
                 let can = self.can_view_step(back);
                 let r = ui.add_enabled(can, egui::Button::new(RichText::new(glyph).size(13.0)).min_size(vec2(28.0, 28.0)));
-                if r.on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
+                if r.on_hover_text(&tip).on_disabled_hover_text(&tip).clicked() {
                     self.view_step(back);
                 }
             }
@@ -186,7 +186,7 @@ impl App {
             ui.separator();
             let ul = self.store.undo.last().map(|e| e.label.clone());
             let r = self.icon_button(ui, "iD-icon-undo", "", false, ul.is_some() && editing);
-            if r.on_hover_text(ul.map_or("Nothing to undo".into(), |l| format!("Undo: {l} (⌘Z)"))).clicked() {
+            if r.on_hover_text(ul.map_or("Nothing to undo".into(), |l| format!("Undo: {l} ({})", crate::keys("⌘Z")))).clicked() {
                 // A move in progress ends first, so its preview can't replay over history.
                 self.finish_move(false);
                 if let Some(l) = self.store.undo() {
@@ -196,7 +196,7 @@ impl App {
             }
             let rl = self.store.redo.last().map(|e| e.label.clone());
             let r = self.icon_button(ui, "iD-icon-redo", "", false, rl.is_some() && editing);
-            if r.on_hover_text(rl.map_or("Nothing to redo".into(), |l| format!("Redo: {l} (Shift-⌘Z)"))).clicked() {
+            if r.on_hover_text(rl.map_or("Nothing to redo".into(), |l| format!("Redo: {l} ({})", crate::keys("Shift-⌘Z")))).clicked() {
                 // A move in progress ends first, so its preview can't replay over history.
                 self.finish_move(false);
                 if let Some(l) = self.store.redo() {

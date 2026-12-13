@@ -33,12 +33,24 @@ base64 = "0.22"
 getrandom = "0.2"
 url = "2"
 libc = "0.2"
+# Open and save dialogs. The portal backend talks to the desktop over D-Bus on
+# Linux, so no GTK is needed to build.
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
 
 # "Show my location" reads the Mac's Core Location fix.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.5"
 objc2-core-location = { version = "0.2", features = ["CLLocation", "CLLocationManager"] }
 security-framework = "3"
+
+# Windows: encrypted secrets (DPAPI), the console of the terminal Brisk was
+# started from, and the user's date format.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security_Cryptography", "Win32_System_Console"] }
+
+# Windows: the exe's icon.
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [profile.dev]
 opt-level = 1

@@ -360,7 +360,11 @@ impl App {
     /// Deletes every selected feature (each through the same checks as
     /// Delete on one), as one undo step.
     pub(super) fn delete_multi(&mut self) {
+        if self.ask_delete(&self.multi.clone(), true) {
+            return;
+        }
         let refs = std::mem::take(&mut self.multi);
+        self.delete_asked = true; // once for all of them
         let start = self.store.undo.len();
         let mut done = 0;
         for r in &refs {
@@ -376,6 +380,7 @@ impl App {
                 }
             }
         }
+        self.delete_asked = false;
         self.deselect();
         self.after_history();
         self.status = format!("Deleted {done} of {} features", refs.len());

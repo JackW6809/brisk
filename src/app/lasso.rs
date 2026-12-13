@@ -131,13 +131,13 @@ impl App {
             return;
         }
         let whole = ctx.input(|i| i.modifiers.alt);
-        let cands: Vec<(Id, [f64; 2])> = self.index.nodes_in_box(lo, hi).into_iter().filter(|(id, _)| self.node_shown(*id)).collect();
+        let cands: Vec<(Id, [f64; 2])> = self.index.nodes_in_box(lo, hi).into_iter().filter(|(id, _)| self.node_editable(*id)).collect();
         let inside = nodes_inside(&l.pts, &cands);
         let found: Vec<ERef> = if whole {
             let store = &self.store;
             features_inside(&inside, |id| store.parent_ways(id), |w| store.cur.ways.get(&w).map(|w| w.nodes.as_slice()))
                 .into_iter()
-                .filter(|r| r.kind != Kind::Way || self.way_shown(r.id))
+                .filter(|r| r.kind != Kind::Way || self.way_editable(r.id))
                 .collect()
         } else {
             inside.into_iter().map(ERef::node).collect()

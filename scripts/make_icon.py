@@ -2,7 +2,7 @@
 """Draws Brisk's app icon: a yellow road with vertex nodes, as iD draws a
 selected road, on a blue tile, with speed streaks for "brisk".
 
-Writes assets/icon.png (1024 x 1024). Needs Pillow:
+Writes assets/icon.png (1024 x 1024) and assets/windows/brisk.ico. Needs Pillow:
     python3 -m pip install pillow
     python3 scripts/make_icon.py
 """
@@ -107,6 +107,11 @@ def main():
     OUT.parent.mkdir(parents=True, exist_ok=True)
     img.save(OUT)
     print(f"wrote {OUT}")
+    # The Windows exe icon, in the sizes Explorer and the taskbar ask for.
+    ico = OUT.parent / "windows" / "brisk.ico"
+    ico.parent.mkdir(parents=True, exist_ok=True)
+    img.convert("RGBA").save(ico, sizes=[(s, s) for s in (16, 24, 32, 48, 64, 128, 256)])
+    print(f"wrote {ico}")
 
 
 if __name__ == "__main__":

@@ -54,6 +54,9 @@ pub struct EditsFile {
     pub base: Vec<Entity>,
     pub undo: Vec<Edit>,
     pub redo: Vec<Edit>,
+    /// The notes kept with deletions (`Store::delete_notes`).
+    #[serde(default)]
+    pub delete_notes: Vec<(ERef, String)>,
     /// A server's own ids for the entities read from it, under the key
     /// its [`ExternalIds`] name (and anything else a build adds).
     #[serde(flatten)]
@@ -132,10 +135,19 @@ impl EditsFile {
         let base: Vec<Entity> = wanted.into_iter().filter_map(|r| store.base.get(r)).collect();
         let undo = store.undo.clone();
         let redo = store.redo.clone();
+        let mut delete_notes: Vec<(ERef, String)> = store.delete_notes.iter().map(|(r, n)| (*r, n.clone())).collect();
+        delete_notes.sort();
         let mut ext = serde_json::Map::new();
         if let Some(map) = ids {
             let mut external: Vec<(Kind, Id, String)> = Vec::new();
             let mut seen: BTreeSet<(Kind, Id)> = BTreeSet::new();
+            for (r, _) in &delete_notes {
+                if r.id > 0 && seen.insert((r.kind, r.id)) {
+                    if let Some(e) = map.external(r.kind, r.id) {
+                        external.push((r.kind, r.id, e));
+                    }
+                }
+            }
             let all = base.iter().chain(
                 undo.iter().chain(&redo).flat_map(|e| &e.changes).flat_map(|(_, b, a)| [b, a]).flatten(),
             );
@@ -159,6 +171,7 @@ impl EditsFile {
             base,
             undo,
             redo,
+            delete_notes,
             ext,
         }
     }
@@ -187,6 +200,11 @@ impl EditsFile {
             for e in &mut self.base {
                 remap(e, &mut f)?;
             }
+            // A note whose id can't be mapped is dropped.
+            self.delete_notes = std::mem::take(&mut self.delete_notes)
+                .into_iter()
+                .filter_map(|(r, n)| Some((ERef { id: f(r.kind, r.id).ok()?, ..r }, n)))
+                .collect();
             for edit in self.undo.iter_mut().chain(&mut self.redo) {
                 for (r, before, after) in &mut edit.changes {
                     r.id = f(r.kind, r.id)?;
@@ -197,6 +215,7 @@ impl EditsFile {
             }
         }
         store.restore_edits(self.base, self.undo, self.redo, self.next_id);
+        store.delete_notes = self.delete_notes.into_iter().collect();
         Ok(())
     }
 }
@@ -513,6 +532,18 @@ mod tests {
 
     fn round_trip(f: &EditsFile) -> EditsFile {
         serde_json::from_str(&serde_json::to_string(f).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn delete_notes_are_kept_with_the_edits() {
+        let mut s = loaded();
+        s.delete(ERef::node(3));
+        s.delete_notes.insert(ERef::node(3), "closed".into());
+        let f = round_trip(&EditsFile::from_store(&s, &server(), None, 100));
+        assert_eq!(f.delete_notes, vec![(ERef::node(3), "closed".to_string())]);
+        let mut back = Store::new();
+        f.restore_into(&mut back, None).unwrap();
+        assert_eq!(back.delete_note(ERef::node(3)), Some("closed"));
     }
 
     #[test]

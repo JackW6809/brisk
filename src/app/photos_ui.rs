@@ -678,7 +678,7 @@ impl App {
             .on_hover_text("Street-level photos from mapillary.com")
             .on_disabled_hover_text("Needs your own Mapillary client token");
         if !has_token {
-            ui.small("For Mapillary, put your own client token in ~/.config/brisk/mapillary_token.");
+            ui.small(format!("For Mapillary, put your own client token in {}.", crate::config_file_text("mapillary_token")));
         }
         if Service::ALL.into_iter().any(|s| self.photos.shown(s)) {
             if self.cam.zoom < sl::MIN_ZOOM {

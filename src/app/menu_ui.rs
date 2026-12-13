@@ -294,7 +294,11 @@ impl App {
             }
             Op::SelectSame => return,
             Op::Delete => {
+                if self.ask_delete(&[r], false) {
+                    return;
+                }
                 self.store.delete(r);
+                self.stack_after_delete(r);
                 self.deselect();
                 self.status = format!("Deleted {r}");
             }
@@ -341,11 +345,11 @@ impl App {
                 ui.set_min_width(170.0);
                 for it in &items {
                     let text = RichText::new(it.op.title());
-                    let b = egui::Button::new(text).shortcut_text(it.op.key()).frame(false).min_size(vec2(170.0, 24.0));
+                    let b = egui::Button::new(text).shortcut_text(crate::keys(it.op.key())).frame(false).min_size(vec2(170.0, 24.0));
                     let r = ui.add_enabled(it.disabled.is_none(), b);
                     let r = match &it.disabled {
                         Some(why) => r.on_disabled_hover_text(why),
-                        None => r.on_hover_text(it.tip),
+                        None => r.on_hover_text(crate::keys(it.tip)),
                     };
                     if r.clicked() {
                         run = Some(it.op);

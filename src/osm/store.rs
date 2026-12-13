@@ -41,11 +41,19 @@ pub struct Store {
     /// the node's own id in the server's data (see
     /// `backend::node_aliases`); this maps those ids to the loaded nodes.
     alias: HashMap<Id, Id>,
+    /// A note kept with a deletion (why it was made), by entity. It only
+    /// matters while that entity is deleted; deleting again replaces it.
+    pub delete_notes: HashMap<ERef, String>,
 }
 
 impl Store {
     pub fn new() -> Self {
         Self { next_id: -1, ..Default::default() }
+    }
+
+    /// The note kept with the deletion of `r`, if any.
+    pub fn delete_note(&self, r: ERef) -> Option<&str> {
+        self.delete_notes.get(&r).map(|s| s.as_str())
     }
 
     pub fn new_id(&mut self) -> Id {
@@ -2187,6 +2195,22 @@ mod tests {
         assert_eq!(s.undo[0].changes.len(), 1);
         assert_eq!(s.undo[0].changes[0].1, Some(Entity::Node(n)));
         assert_eq!(s.cur.nodes[&1].lon, 6.0);
+    }
+
+    #[test]
+    fn a_delete_note_stays_through_undo_and_redo_and_clear_drops_it() {
+        let mut s = sample();
+        let r = ERef::node(1);
+        s.delete(r);
+        s.delete_notes.insert(r, "closed".into());
+        assert_eq!(s.delete_note(r), Some("closed"));
+        s.undo();
+        s.redo();
+        assert!(s.cur.get(r).is_none());
+        assert_eq!(s.delete_note(r), Some("closed"));
+        assert_eq!(s.delete_note(ERef::node(2)), None);
+        s.clear();
+        assert_eq!(s.delete_note(r), None);
     }
 
     #[test]

@@ -4,8 +4,9 @@
 //! On macOS they live in your login Keychain (service "Brisk"). Brisk, as
 //! signed by scripts/bundle_macos.sh, reads them without asking; any other
 //! program, or a Brisk built with another signature, makes macOS ask you
-//! first. Elsewhere (and in tests) each is a file in ~/.config/brisk that
-//! only you can read.
+//! first. On Windows each is a file in the settings folder, encrypted with
+//! DPAPI so only your Windows account can read it. Elsewhere (and in
+//! tests) each is a file in ~/.config/brisk that only you can read.
 //!
 //! Each secret is one JSON document. Brisk used to keep them in files; the
 //! first read moves a file into the Keychain and deletes it once the
@@ -38,7 +39,7 @@ pub fn read(s: &Secret, file: Option<&Path>) -> Result<Option<String>> {
     #[cfg(not(all(target_os = "macos", not(any(test, feature = "test-support")))))]
     {
         let _ = s;
-        file.map_or(Ok(None), read_file)
+        file.map_or(Ok(None), read_secret_file)
     }
 }
 
@@ -53,7 +54,7 @@ pub fn read_for_update(s: &Secret, file: Option<&Path>) -> Result<Option<String>
     #[cfg(not(all(target_os = "macos", not(any(test, feature = "test-support")))))]
     {
         let _ = s;
-        file.map_or(Ok(None), read_file)
+        file.map_or(Ok(None), read_secret_file)
     }
 }
 
@@ -66,11 +67,101 @@ pub fn write(s: &Secret, file: Option<&Path>, text: &str) -> Result<()> {
     #[cfg(not(all(target_os = "macos", not(any(test, feature = "test-support")))))]
     {
         let path = file.ok_or_else(|| anyhow::anyhow!("no home folder for the {}", s.what))?;
+        write_secret_file(path, text)
+    }
+}
+
+/// A secret file's text. On Windows the file is encrypted, but a plaintext
+/// one an older Brisk wrote is read as it is (the next write encrypts it).
+#[cfg(not(all(target_os = "macos", not(any(test, feature = "test-support")))))]
+fn read_secret_file(path: &Path) -> Result<Option<String>> {
+    #[cfg(all(windows, not(any(test, feature = "test-support"))))]
+    {
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(anyhow::Error::new(e).context(format!("could not read {}", path.display()))),
+        };
+        // Every secret is a JSON object, which starts with `{`; DPAPI's
+        // encrypted blobs never do.
+        if bytes.trim_ascii_start().first() == Some(&b'{') {
+            return String::from_utf8(bytes).map(Some).map_err(|_| anyhow::anyhow!("{} is damaged", path.display()));
+        }
+        let plain = dpapi::unprotect(&bytes).map_err(|e| anyhow::anyhow!("could not decrypt {}: {e}", path.display()))?;
+        String::from_utf8(plain).map(Some).map_err(|_| anyhow::anyhow!("{} is damaged", path.display()))
+    }
+    #[cfg(not(all(windows, not(any(test, feature = "test-support")))))]
+    {
+        read_file(path)
+    }
+}
+
+/// Writes a secret file: private, and on Windows encrypted.
+#[cfg(not(all(target_os = "macos", not(any(test, feature = "test-support")))))]
+fn write_secret_file(path: &Path, text: &str) -> Result<()> {
+    #[cfg(all(windows, not(any(test, feature = "test-support"))))]
+    {
+        let blob = dpapi::protect(text.as_bytes()).map_err(|e| anyhow::anyhow!("could not encrypt the secret: {e}"))?;
+        crate::cookie_session::write_private(path, &blob, "json.tmp")
+    }
+    #[cfg(not(all(windows, not(any(test, feature = "test-support")))))]
+    {
         crate::cookie_session::write_private(path, text.as_bytes(), "json.tmp")
     }
 }
 
+/// Windows' Data Protection API: encrypts for the current Windows user.
+// Unused in test builds, which keep secrets in plain files (its own test
+// calls it directly).
+#[cfg(windows)]
+#[cfg_attr(any(test, feature = "test-support"), allow(dead_code))]
+mod dpapi {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPT_INTEGER_BLOB};
+
+    /// Runs one of the two DPAPI calls and copies out what it returns.
+    fn run(
+        data: &[u8],
+        call: unsafe extern "system" fn(*const CRYPT_INTEGER_BLOB, *mut CRYPT_INTEGER_BLOB) -> i32,
+    ) -> Result<Vec<u8>, std::io::Error> {
+        let len = u32::try_from(data.len()).map_err(|_| std::io::Error::other("too large"))?;
+        let input = CRYPT_INTEGER_BLOB { cbData: len, pbData: data.as_ptr() as *mut u8 };
+        let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: null_mut() };
+        // SAFETY: `input` points at `data`, which outlives the call. On
+        // success DPAPI allocates `out` with LocalAlloc: it is copied, then
+        // freed once.
+        unsafe {
+            if call(&input, &mut out) == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let bytes = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+            LocalFree(out.pbData as _);
+            Ok(bytes)
+        }
+    }
+
+    /// Encrypts `data` for this Windows user.
+    pub fn protect(data: &[u8]) -> Result<Vec<u8>, std::io::Error> {
+        unsafe extern "system" fn call(i: *const CRYPT_INTEGER_BLOB, o: *mut CRYPT_INTEGER_BLOB) -> i32 {
+            // Current-user scope (flags 0), no description, entropy or prompt.
+            CryptProtectData(i, null(), null(), null(), null(), 0, o)
+        }
+        run(data, call)
+    }
+
+    /// Decrypts what `protect` made, for the same Windows user.
+    pub fn unprotect(data: &[u8]) -> Result<Vec<u8>, std::io::Error> {
+        unsafe extern "system" fn call(i: *const CRYPT_INTEGER_BLOB, o: *mut CRYPT_INTEGER_BLOB) -> i32 {
+            CryptUnprotectData(i, null_mut(), null(), null(), null(), 0, o)
+        }
+        run(data, call)
+    }
+}
+
 /// A file's text, `None` if it isn't there.
+// Windows reads its encrypted files itself.
+#[cfg_attr(all(windows, not(any(test, feature = "test-support"))), allow(dead_code))]
 fn read_file(path: &Path) -> Result<Option<String>> {
     match std::fs::read_to_string(path) {
         Ok(t) => Ok(Some(t)),
@@ -196,6 +287,17 @@ mod tests {
         }
         assert!(write(&OSM_TOKENS, None, "x").is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows' encryption round trip, and what DPAPI makes is not the text.
+    #[cfg(windows)]
+    #[test]
+    fn dpapi_round_trip() {
+        let text = b"{\"token\":\"secret value\"}";
+        let blob = dpapi::protect(text).unwrap();
+        assert!(!blob.windows(text.len()).any(|w| w == text));
+        assert_eq!(dpapi::unprotect(&blob).unwrap(), text);
+        assert!(dpapi::unprotect(b"not a blob").is_err());
     }
 
     /// Uses the real login Keychain, under the service "Brisk test".

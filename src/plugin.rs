@@ -54,6 +54,18 @@ pub enum DrawSlot {
     OverMenu,
 }
 
+/// A question to ask before features are deleted (see
+/// [`Plugin::delete_prompt`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeletePrompt {
+    pub title: String,
+    pub text: String,
+    /// The choices: what is shown, and the note kept with the deletion.
+    pub options: Vec<(String, String)>,
+    /// The features the chosen note is kept for.
+    pub applies_to: Vec<crate::osm::ERef>,
+}
+
 /// A part of the editor's own panes that a plugin can add to or take over
 /// (see [`Plugin::pane_section`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,6 +265,13 @@ pub trait Plugin {
     /// Why saving can't go ahead now, and the geometry is locked, if it
     /// can't: asked often, so keep it cheap. (The Save button is hidden.)
     fn save_blocked(&self, _app: &App) -> Option<EditLock> {
+        None
+    }
+
+    /// A question to ask before `refs` are deleted: the user picks one of the
+    /// options (or cancels, and nothing is deleted), and the note is kept
+    /// with each of `applies_to` (`Store::delete_note`).
+    fn delete_prompt(&self, _app: &App, _refs: &[crate::osm::ERef]) -> Option<DeletePrompt> {
         None
     }
 

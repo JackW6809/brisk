@@ -1075,6 +1075,10 @@ pub fn build_scoped(store: &Store, origin: [f64; 2], filter: &crate::features::F
         if parents.is_empty() {
             continue;
         }
+        // No vertex on a way the dataset draws for reference only.
+        if filter.dataset().is_some_and(|d| all.iter().any(|w| g.ways.get(w).is_some_and(|w| d.reference_only(&w.tags)))) {
+            continue;
+        }
         let shared = parents.len() > 1;
         let endpoint = parents.iter().any(|w| {
             g.ways.get(w).is_some_and(|w| !w.is_closed() && (w.nodes.first() == Some(&n.id) || w.nodes.last() == Some(&n.id)))

@@ -15,18 +15,132 @@ use egui::{vec2, RichText};
 const REACH: f64 = 40.0;
 /// How far roads beyond a via way are drawn, in metres.
 const FAR_REACH: f64 = 25.0;
-/// The most the diagram shows around the junction, in metres.
-const MAX_EXTENT: f64 = 150.0;
+/// The diagram's height, as in iD's restriction editor.
+const BOX_HEIGHT: f32 = 370.0;
+/// How far from the road a turn marker sits, in points.
+const MARK_AT: f32 = 60.0;
 
 const GREEN: Color32 = Color32::from_rgb(46, 160, 67);
 const RED: Color32 = Color32::from_rgb(214, 54, 54);
 const BLUE: Color32 = Color32::from_rgb(40, 110, 215);
 const GREY: Color32 = Color32::from_rgb(150, 150, 150);
 
-/// A point `frac` of the way along a polyline.
-fn along(pts: &[Pos2], frac: f32) -> (Pos2, egui::Vec2) {
-    let total: f32 = pts.windows(2).map(|w| (w[1] - w[0]).length()).sum();
-    let mut want = total * frac;
+/// How wide the outline of a road in the preview is, in points (iD's).
+const HALO_WIDTH: f32 = 25.0;
+
+/// An outline colour for a turn's state, as iD's: see-through (0.7).
+fn halo_colour(t: &Turn) -> Color32 {
+    let (r, g, b) = match t {
+        Turn::Allowed => (0x55, 0xbb, 0x33),
+        Turn::No(_) => (0xdd, 0x55, 0x33),
+        Turn::Only(_) => (0x66, 0x88, 0xff),
+        Turn::Implied(_) => (0x77, 0x77, 0x77),
+    };
+    Color32::from_rgba_unmultiplied(r, g, b, 178)
+}
+
+/// The outline of the road the turns start from: iD's grey.
+fn from_halo() -> Color32 {
+    Color32::from_rgba_unmultiplied(0x77, 0x77, 0x77, 178)
+}
+
+/// The colour of a turn's state, for markers.
+fn state_colour(t: &Turn) -> Color32 {
+    match t {
+        Turn::Allowed => GREEN,
+        Turn::No(_) => RED,
+        Turn::Only(_) => BLUE,
+        Turn::Implied(_) => GREY,
+    }
+}
+
+/// How a road is drawn: the map's colours, with iD's widths.
+struct Look {
+    casing: Color32,
+    fill: Color32,
+    casing_w: f32,
+    fill_w: f32,
+    rank: i32,
+}
+
+fn look(tags: &crate::osm::model::Tags) -> Look {
+    let st = crate::style::way_style(tags);
+    let rgb = |c: u32| Color32::from_rgba_unmultiplied(c as u8, (c >> 8) as u8, (c >> 16) as u8, (c >> 24) as u8);
+    // iD's css/30_highways.css at normal zoom.
+    let (casing_w, fill_w) = match tags.get("highway").map(String::as_str) {
+        Some("service") if tags.get("service").is_some_and(|s| s == "driveway") => (6.25, 4.25),
+        Some(
+            "living_street" | "bus_guideway" | "service" | "track" | "road" | "motorway_link" | "trunk_link" | "primary_link" | "secondary_link"
+            | "tertiary_link",
+        ) => (7.0, 5.0),
+        Some("path" | "footway" | "cycleway" | "bridleway" | "corridor" | "ladder" | "via_ferrata" | "steps") => (5.0, 3.0),
+        _ => (10.0, 8.0),
+    };
+    Look {
+        casing: st.casing.map_or(Color32::from_gray(150), |p| rgb(p.color)),
+        fill: rgb(st.stroke.color),
+        casing_w,
+        fill_w,
+        rank: st.rank,
+    }
+}
+
+/// Where arrows go along a polyline: one every `spacing` points, the first
+/// `first` along, each with the way the line heads there. Only those inside
+/// `rect` are made, however long the line runs on beyond it.
+fn arrow_spots(pts: &[Pos2], rect: Rect, first: f32, spacing: f32) -> Vec<(Pos2, egui::Vec2)> {
+    let mut out = Vec::new();
+    let mut walked = 0.0_f32;
+    for w in pts.windows(2) {
+        let delta = w[1] - w[0];
+        let len = delta.length();
+        if len <= 0.0 {
+            continue;
+        }
+        // The part of this segment inside the rect (Liang-Barsky).
+        let (mut t0, mut t1) = (0.0_f32, 1.0_f32);
+        for (p, q) in [
+            (-delta.x, w[0].x - rect.min.x),
+            (delta.x, rect.max.x - w[0].x),
+            (-delta.y, w[0].y - rect.min.y),
+            (delta.y, rect.max.y - w[0].y),
+        ] {
+            if p == 0.0 {
+                if q < 0.0 {
+                    t1 = -1.0;
+                }
+            } else {
+                let t = q / p;
+                if p < 0.0 { t0 = t0.max(t) } else { t1 = t1.min(t) }
+            }
+        }
+        if t0 <= t1 {
+            let from = walked + t0 * len;
+            let mut at = first + ((from - first) / spacing).ceil().max(0.0) * spacing;
+            while at <= walked + t1 * len {
+                out.push((w[0] + delta * ((at - walked) / len), delta / len));
+                at += spacing;
+            }
+        }
+        walked += len;
+    }
+    out
+}
+
+/// Small arrows along a one-way road, `forward` along the points or back.
+fn arrows(painter: &egui::Painter, pts: &[Pos2], forward: bool, road: Color32, rect: Rect) {
+    let lum = 0.3 * road.r() as f32 + 0.59 * road.g() as f32 + 0.11 * road.b() as f32;
+    let colour = if lum > 150.0 { Color32::from_gray(70) } else { Color32::from_gray(240) };
+    for (p, d) in arrow_spots(pts, rect, 12.0, 25.0) {
+        let d = if forward { d } else { -d };
+        let n = vec2(-d.y, d.x);
+        painter.add(egui::Shape::convex_polygon(vec![p + d * 2.5, p - d * 2.0 + n * 2.0, p - d * 2.0 - n * 2.0], colour, Stroke::NONE));
+    }
+}
+
+/// The point `px` along a polyline (or its end), and the way it heads.
+fn along(pts: &[Pos2], px: f32) -> (Pos2, egui::Vec2) {
+    let mut want = px;
     for w in pts.windows(2) {
         let d = (w[1] - w[0]).length();
         if d > 0.0 && want <= d {
@@ -98,26 +212,30 @@ impl App {
         let mut select: Option<ERef> = None;
         egui::CollapsingHeader::new(RichText::new(header).strong()).default_open(true).show(ui, |ui| {
             let w = ui.available_width();
-            let h = w.min(280.0);
-            let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+            let (rect, resp) = ui.allocate_exact_size(vec2(w, BOX_HEIGHT), Sense::click());
             let painter = ui.painter_at(rect);
             let dark = ui.visuals().dark_mode;
             painter.rect_filled(rect, 6.0, Color32::from_gray(if dark { 52 } else { 236 }));
-            // Fit everything drawn, centred on it (not on the junction, so
-            // roads that all lie to one side use the whole box).
-            let all_pts: Vec<[f64; 2]> =
-                legs.iter().flat_map(|l| l.points.iter()).chain(far.iter().flat_map(|f| f.leg.points.iter().chain(&f.via_points))).copied().collect();
-            let (lo, hi) = all_pts.iter().fold(([0.0f64, 0.0f64], [0.0f64, 0.0f64]), |(lo, hi), p| {
+            // Zoom as iD does: map zoom 22, or out to fit the key vertices
+            // (the junction and the nearby nodes where roads meet), centred on
+            // them. There is no text over the box, so no room is kept at its top.
+            let around = turns::intersection(&self.store, node, turns::INTERSECTION_DIST);
+            let (lo, hi) = around.vertices.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), (_, p)| {
                 ([lo[0].min(p[0]), lo[1].min(p[1])], [hi[0].max(p[0]), hi[1].max(p[1])])
             });
-            let mut mid = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
-            let full = (hi[0] - lo[0]).max(hi[1] - lo[1]) / 2.0;
-            if full > MAX_EXTENT {
-                // Too big to fit (a long via way): keep the junction in view.
-                mid = [0.0, 0.0];
+            let (lo, hi) = if around.vertices.is_empty() { ([0.0; 2], [0.0; 2]) } else { (lo, hi) };
+            let mid = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
+            let lat = self.store.cur.nodes.get(&node).map_or(0.0, |n| n.lat);
+            // Points per ground metre at zoom 22 (a 256-point tile at zoom 0).
+            let at22 = 256.0 * 4_194_304.0 / (40_075_016.686 * crate::geo::ground_factor(lat));
+            let mut zoom_out = 0.0f64;
+            if around.vertices.len() > 1 {
+                let h_pad = (w as f64 * 0.4).clamp(110.0, 160.0);
+                let h_factor = (hi[0] - lo[0]) * at22 / (w as f64 - h_pad).max(1.0);
+                let v_factor = (hi[1] - lo[1]) * at22 / (BOX_HEIGHT as f64 - 160.0);
+                zoom_out = h_factor.log2().max(v_factor.log2()).max(0.0);
             }
-            let half = full.clamp(REACH / 2.0, MAX_EXTENT);
-            let scale = ((rect.width().min(rect.height()) / 2.0 - 18.0) as f64 / half) as f32;
+            let scale = (at22 / 2f64.powf(zoom_out)) as f32;
             let to_screen = |pts: &[[f64; 2]]| -> Vec<Pos2> {
                 pts.iter().map(|p| rect.center() + vec2((p[0] - mid[0]) as f32 * scale, -(p[1] - mid[1]) as f32 * scale)).collect()
             };
@@ -128,59 +246,6 @@ impl App {
             let hover = resp.hover_pos();
             let painter = painter.with_clip_rect(rect.shrink(2.0));
 
-            // Roads beyond via ways, under the junction's own roads.
-            for pts in far_screen.iter().chain(&via_screen) {
-                painter.add(egui::Shape::line(pts.clone(), Stroke::new(16.0_f32, Color32::from_gray(150))));
-            }
-            for pts in far_screen.iter().chain(&via_screen) {
-                painter.add(egui::Shape::line(pts.clone(), Stroke::new(12.0_f32, Color32::from_gray(if dark { 215 } else { 245 }))));
-            }
-            // Roads: casing, then fill; the chosen "from" road in yellow.
-            for (i, pts) in screen.iter().enumerate() {
-                let casing = if Some(i) == from_idx { Color32::from_rgb(230, 150, 20) } else { Color32::from_gray(150) };
-                painter.add(egui::Shape::line(pts.clone(), Stroke::new(16.0_f32, casing)));
-            }
-            for (i, pts) in screen.iter().enumerate() {
-                let fill = if Some(i) == from_idx { Color32::from_rgb(255, 214, 90) } else { Color32::WHITE };
-                painter.add(egui::Shape::line(pts.clone(), Stroke::new(12.0_f32, fill)));
-            }
-            // One-way arrows a third of the way out.
-            for (l, pts) in legs.iter().zip(&screen).chain(far.iter().map(|f| &f.leg).zip(&far_screen)) {
-                if l.oneway {
-                    let (p, d) = along(pts, 0.35);
-                    let d = if l.can_enter { -d } else { d };
-                    let n = vec2(-d.y, d.x);
-                    painter.add(egui::Shape::convex_polygon(
-                        vec![p + d * 5.0, p - d * 4.0 + n * 4.0, p - d * 4.0 - n * 4.0],
-                        Color32::from_gray(90),
-                        Stroke::NONE,
-                    ));
-                }
-            }
-            painter.circle(c, 5.0, Color32::WHITE, Stroke::new(2.0_f32, Color32::from_gray(60)));
-            for pts in &far_screen {
-                painter.circle(pts[0], 3.5, Color32::WHITE, Stroke::new(1.5_f32, Color32::from_gray(90)));
-            }
-
-            // Turn markers for the chosen road.
-            let mut markers: Vec<(usize, Pos2, Turn)> = Vec::new();
-            if let Some(f) = from_idx {
-                for (t, l) in legs.iter().enumerate() {
-                    if !l.can_exit {
-                        continue;
-                    }
-                    // A U-turn marker sits beside the road it turns back onto.
-                    let p = if t == f {
-                        let (p, d) = along(&screen[t], 0.45);
-                        p + vec2(-d.y, d.x) * 20.0
-                    } else {
-                        along(&screen[t], 0.7).0
-                    };
-                    markers.push((t, p, turns::junction_turn(&self.store, node, &rules, &legs[f], l)));
-                }
-            }
-            // Turns through via ways: not back along the road we came from.
-            let mut far_markers: Vec<(usize, Pos2, Turn)> = Vec::new();
             // A far marker beyond the box (a rule through a long via way)
             // is pinned to its edge, on the line from the junction.
             let inner = rect.shrink(14.0);
@@ -195,6 +260,30 @@ impl App {
                 let t = reach(d.x, inner.min.x, inner.max.x, c.x).min(reach(d.y, inner.min.y, inner.max.y, c.y)).min(1.0);
                 c + d * t
             };
+            // Turn markers for the chosen road.
+            let mut markers: Vec<(usize, Pos2, Turn)> = Vec::new();
+            if let Some(f) = from_idx {
+                for (t, l) in legs.iter().enumerate() {
+                    if !l.can_exit {
+                        continue;
+                    }
+                    // A U-turn marker sits beside the road it turns back onto.
+                    // Each marker stays on its road and inside the box: nearer
+                    // the junction where the box is tight, else pinned.
+                    let at = |px: f32| {
+                        if t == f {
+                            let (p, d) = along(&screen[t], px * 0.7);
+                            p + vec2(-d.y, d.x) * 20.0
+                        } else {
+                            along(&screen[t], px).0
+                        }
+                    };
+                    let p = [MARK_AT, 48.0, 36.0, 24.0, 14.0].into_iter().map(at).find(|p| inner.contains(*p)).unwrap_or_else(|| pin(at(14.0)));
+                    markers.push((t, p, turns::junction_turn(&self.store, node, &rules, &legs[f], l)));
+                }
+            }
+            // Turns through via ways: not back along the road we came from.
+            let mut far_markers: Vec<(usize, Pos2, Turn)> = Vec::new();
             if let Some(f) = from_idx {
                 // Existing restrictions first, so they always get a marker.
                 let mut todo: Vec<(usize, Turn, bool)> = far
@@ -215,8 +304,8 @@ impl App {
                     // road to a free spot. A restriction keeps its marker
                     // even where none is free; a plain turn is left out.
                     let free = |p: Pos2| !markers.iter().chain(&far_markers).any(|(_, q, _)| (*q - p).length() < 24.0);
-                    let spot = [0.75, 0.9, 0.6, 1.0, 0.45, 0.3].into_iter().map(|t| pin(along(&far_screen[i], t).0)).find(|p| free(*p));
-                    match spot.or(ruled.then(|| pin(along(&far_screen[i], 0.75).0))) {
+                    let spot = [60.0, 80.0, 40.0, 100.0, 25.0, 120.0].into_iter().map(|t| pin(along(&far_screen[i], t).0)).find(|p| free(*p));
+                    match spot.or(ruled.then(|| pin(along(&far_screen[i], MARK_AT).0))) {
                         Some(p) => far_markers.push((i, p, state)),
                         None => continue,
                     }
@@ -233,21 +322,111 @@ impl App {
                 _ => false,
             };
             let hovered_far = near_far.filter(|_| far_wins).map(|(m, _)| m);
+            let hovered_marker = near.filter(|_| !far_wins).map(|(m, _)| m);
+            let near_leg = hover.and_then(|h| {
+                (0..legs.len())
+                    .map(|i| (i, dist_to_polyline(h, &screen[i])))
+                    .filter(|(_, d)| *d < 12.0)
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(i, _)| i)
+            });
+            // Hovering a road we could start from (not over a marker) previews
+            // its turns as coloured outlines on the roads it turns onto.
+            let preview = near_leg.filter(|&i| legs[i].can_enter && Some(i) != from_idx && hovered_marker.is_none() && hovered_far.is_none());
+            let mut halos: Vec<(Vec<Pos2>, Color32)> = Vec::new();
+            if let Some(f) = from_idx {
+                halos.push((screen[f].clone(), from_halo()));
+            }
+            if let Some(h) = preview {
+                halos.push((screen[h].clone(), from_halo()));
+                for (t, l) in legs.iter().enumerate().filter(|(t, l)| *t != h && l.can_exit) {
+                    halos.push((screen[t].clone(), halo_colour(&turns::junction_turn(&self.store, node, &rules, &legs[h], l))));
+                }
+                let beyond = turns::shown_far_legs(&self.store, node, self.turn_via, FAR_REACH, &way_rules, Some(legs[h].way));
+                for fl in beyond.iter().filter(|fl| !fl.via.contains(&legs[h].way)) {
+                    let c = halo_colour(&turns::via_turn(&self.store, node, &legs[h], fl));
+                    halos.push((to_screen(&fl.via_points), c));
+                    halos.push((to_screen(&fl.leg.points), c));
+                }
+            }
+            // The intersection's roads, whole (cut to what the box can show).
+            let keep = (rect.size().length() as f64 / 2.0) / scale as f64 + mid[0].hypot(mid[1]);
+            let mut ctx: Vec<(Look, Vec<Pos2>, i8)> = around
+                .ways
+                .iter()
+                .filter_map(|cw| {
+                    let tags = &self.store.cur.ways.get(&cw.way)?.tags;
+                    Some((look(tags), to_screen(turns::trim_near(&cw.points, keep)), turns::oneway_dir(tags)))
+                })
+                .collect();
+            ctx.sort_by_key(|c| c.0.rank);
+            // Outlines under the roads: the chosen road, and the previewed turns.
+            for (pts, colour) in &halos {
+                painter.add(egui::Shape::line(pts.clone(), Stroke::new(HALO_WIDTH, *colour)));
+            }
+            let way_look = |way: Id| self.store.cur.ways.get(&way).map_or_else(|| look(&Default::default()), |w| look(&w.tags));
+            // Any road the walk missed (a rule's via way, say) is drawn too.
+            let has = |way: Id| around.ways.iter().any(|cw| cw.way == way);
+            let mut extra: Vec<(Look, Vec<Pos2>)> = Vec::new();
+            let mut extra_arrows: Vec<(usize, bool)> = Vec::new();
+            for (l, pts) in legs.iter().zip(&screen).filter(|(l, _)| !has(l.way)) {
+                if l.oneway {
+                    extra_arrows.push((extra.len(), !l.can_enter));
+                }
+                extra.push((way_look(l.way), pts.clone()));
+            }
+            for (i, f) in far.iter().enumerate() {
+                if !has(f.leg.way) {
+                    if f.leg.oneway {
+                        extra_arrows.push((extra.len(), !f.leg.can_enter));
+                    }
+                    extra.push((way_look(f.leg.way), far_screen[i].clone()));
+                }
+                if f.via.iter().any(|v| !has(*v)) {
+                    extra.push((way_look(f.via[0]), via_screen[i].clone()));
+                }
+            }
+            for (lk, pts, _) in &ctx {
+                painter.add(egui::Shape::line(pts.clone(), Stroke::new(lk.casing_w, lk.casing)));
+            }
+            for (lk, pts) in &extra {
+                painter.add(egui::Shape::line(pts.clone(), Stroke::new(lk.casing_w, lk.casing)));
+            }
+            for (lk, pts, _) in &ctx {
+                painter.add(egui::Shape::line(pts.clone(), Stroke::new(lk.fill_w, lk.fill)));
+            }
+            for (lk, pts) in &extra {
+                painter.add(egui::Shape::line(pts.clone(), Stroke::new(lk.fill_w, lk.fill)));
+            }
+            // One-way arrows along the roads.
+            for (lk, pts, dir) in &ctx {
+                if *dir != 0 {
+                    arrows(&painter, pts, *dir > 0, lk.fill, rect);
+                }
+            }
+            for (i, forward) in extra_arrows {
+                arrows(&painter, &extra[i].1, forward, extra[i].0.fill, rect);
+            }
+            // The key vertices, like the map's grey vertices.
+            for (id, p) in &around.vertices {
+                if *id != node {
+                    painter.circle(to_screen(&[*p])[0], 2.5, Color32::from_gray(225), Stroke::new(1.0_f32, Color32::from_gray(110)));
+                }
+            }
+            painter.circle(c, 5.0, Color32::WHITE, Stroke::new(2.0_f32, Color32::from_gray(60)));
+            for pts in &far_screen {
+                painter.circle(pts[0], 3.5, Color32::WHITE, Stroke::new(1.5_f32, Color32::from_gray(90)));
+            }
+
             // Show the route of the hovered turn through its via ways.
             if let Some((i, _, _)) = hovered_far {
                 let route = Stroke::new(4.0_f32, Color32::from_rgb(255, 170, 40));
                 painter.add(egui::Shape::line(via_screen[i].clone(), route));
                 painter.add(egui::Shape::line(far_screen[i].clone(), route));
             }
-            let hovered_marker = near.filter(|_| !far_wins).map(|(m, _)| m);
             let all = markers.iter().map(|m| (false, *m)).chain(far_markers.iter().map(|m| (true, *m)));
-            for (is_far, (t, p, state)) in all {
-                let fill = match state {
-                    Turn::Allowed => GREEN,
-                    Turn::No(_) => RED,
-                    Turn::Only(_) => BLUE,
-                    Turn::Implied(_) => GREY,
-                };
+            for (is_far, (t, p, state)) in all.filter(|_| preview.is_none()) {
+                let fill = state_colour(&state);
                 let hovered = if is_far { hovered_far.is_some_and(|m| m.0 == t) } else { hovered_marker.is_some_and(|m| m.0 == t) };
                 let r = if hovered { 12.0 } else { 10.0 };
                 painter.circle(p, r, fill, Stroke::new(2.0_f32, Color32::WHITE));
@@ -264,7 +443,7 @@ impl App {
                     }
                     // An arrow pointing out along the road.
                     Turn::Only(_) => {
-                        let (_, d) = if is_far { along(&far_screen[t], 0.75) } else { along(&screen[t], 0.7) };
+                        let (_, d) = if is_far { along(&far_screen[t], MARK_AT) } else { along(&screen[t], MARK_AT) };
                         let d = if !is_far && Some(t) == from_idx { -d } else { d };
                         let n = vec2(-d.y, d.x);
                         painter.line_segment([p - d * 5.0, p + d * 5.0], s);
@@ -275,13 +454,6 @@ impl App {
             }
 
             // Hover text and clicks.
-            let near_leg = hover.and_then(|h| {
-                (0..legs.len())
-                    .map(|i| (i, dist_to_polyline(h, &screen[i])))
-                    .filter(|(_, d)| *d < 12.0)
-                    .min_by(|a, b| a.1.total_cmp(&b.1))
-                    .map(|(i, _)| i)
-            });
             if let (Some((i, _, state)), Some(f)) = (hovered_far, from_idx) {
                 let (from, fl) = (&legs[f], &far[i]);
                 let via: Vec<String> = fl.via.iter().filter_map(|v| self.store.cur.ways.get(v)).map(crate::validate::describe_way).collect();
@@ -398,5 +570,28 @@ impl App {
         if let Some(r) = select {
             self.selected = Some(r);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arrows_are_only_made_inside_the_box() {
+        let rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(300.0, 100.0));
+        // A line 17,000 points long that crosses the box.
+        let line = [pos2(-8000.0, 50.0), pos2(9000.0, 50.0)];
+        let spots = arrow_spots(&line, rect, 12.0, 25.0);
+        assert!(!spots.is_empty() && spots.len() <= 13, "{}", spots.len());
+        assert!(spots.iter().all(|(p, d)| rect.contains(*p) && (*d - vec2(1.0, 0.0)).length() < 1e-4));
+        // The spacing carries on from the line's start: 12 + 25k.
+        assert!(spots.iter().all(|(p, _)| ((p.x + 8000.0 - 12.0) / 25.0).fract().abs() < 1e-2 || ((p.x + 8000.0 - 12.0) / 25.0).fract() > 0.99));
+        // A line that misses the box has none.
+        assert!(arrow_spots(&[pos2(-500.0, 500.0), pos2(500.0, 500.0)], rect, 12.0, 25.0).is_empty());
+        // Phase carries across bends.
+        let bent = [pos2(0.0, 10.0), pos2(30.0, 10.0), pos2(30.0, 90.0)];
+        let xs: Vec<Pos2> = arrow_spots(&bent, rect, 12.0, 25.0).into_iter().map(|s| s.0).collect();
+        assert_eq!(xs, vec![pos2(12.0, 10.0), pos2(30.0, 17.0), pos2(30.0, 42.0), pos2(30.0, 67.0)]);
     }
 }

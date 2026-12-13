@@ -10,11 +10,16 @@ MANIFEST=${BRISK_MANIFEST:-Cargo.toml}
 BIN=${BRISK_BIN:-brisk}
 # Built from the manifest's folder, so its .cargo/config.toml applies.
 (cd "$(dirname "$MANIFEST")" && cargo build --release --bin "$BIN")
+# Where cargo put the build: a .cargo/config.toml (such as the shared one
+# for worktrees) may move it out of target/. The app itself still goes in
+# this folder's target/release.
+BUILD_DIR=$(cd "$(dirname "$MANIFEST")" && cargo metadata --format-version 1 --no-deps --offline |
+  sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 APP=target/release/Brisk.app
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "target/release/$BIN" "$APP/Contents/MacOS/brisk"
+cp "${BUILD_DIR:-target}/release/$BIN" "$APP/Contents/MacOS/brisk"
 # Finder icon: every size macOS wants, from assets/icon.png.
 SET=target/release/brisk.iconset
 rm -rf "$SET" && mkdir -p "$SET"
