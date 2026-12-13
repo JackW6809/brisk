@@ -3,13 +3,23 @@
 # Usage: scripts/bundle_macos.sh   (from the project folder)
 # BRISK_MANIFEST (default Cargo.toml) and BRISK_BIN (default brisk) pick
 # another crate and binary to wrap, for builds that add plugins; the
-# executable inside the app is always called brisk.
+# executable inside the app is always called brisk. BRISK_TARGETS, a
+# space-separated list of Rust targets (such as "aarch64-apple-darwin
+# x86_64-apple-darwin"), builds each one and joins them into one universal
+# binary; without it the build is for this Mac only.
 set -eu
 cd "$(dirname "$0")/.."
 MANIFEST=${BRISK_MANIFEST:-Cargo.toml}
 BIN=${BRISK_BIN:-brisk}
+TARGETS=${BRISK_TARGETS:-}
 # Built from the manifest's folder, so its .cargo/config.toml applies.
-(cd "$(dirname "$MANIFEST")" && cargo build --release --bin "$BIN")
+if [ -z "$TARGETS" ]; then
+  (cd "$(dirname "$MANIFEST")" && cargo build --release --bin "$BIN")
+else
+  for t in $TARGETS; do
+    (cd "$(dirname "$MANIFEST")" && cargo build --release --bin "$BIN" --target "$t")
+  done
+fi
 # Where cargo put the build: a .cargo/config.toml (such as the shared one
 # for worktrees) may move it out of target/. The app itself still goes in
 # this folder's target/release.
@@ -19,7 +29,13 @@ VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 APP=target/release/Brisk.app
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "${BUILD_DIR:-target}/release/$BIN" "$APP/Contents/MacOS/brisk"
+if [ -z "$TARGETS" ]; then
+  cp "${BUILD_DIR:-target}/release/$BIN" "$APP/Contents/MacOS/brisk"
+else
+  set --
+  for t in $TARGETS; do set -- "$@" "${BUILD_DIR:-target}/$t/release/$BIN"; done
+  lipo -create "$@" -output "$APP/Contents/MacOS/brisk"
+fi
 # Finder icon: every size macOS wants, from assets/icon.png.
 SET=target/release/brisk.iconset
 rm -rf "$SET" && mkdir -p "$SET"

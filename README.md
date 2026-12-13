@@ -29,7 +29,7 @@ See **[all features](docs/features.md)** for the full tour.
 
 ## Get started
 
-You'll need [Rust](https://rustup.rs) (a recent stable toolchain).
+Ready-made builds for macOS, Windows and Linux are on the [releases page](https://github.com/JackW6809/brisk/releases). To build it yourself, you'll need [Rust](https://rustup.rs) (a recent stable toolchain).
 
 ```bash
 git clone https://github.com/JackW6809/brisk.git

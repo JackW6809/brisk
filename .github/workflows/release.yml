@@ -1,0 +1,165 @@
+name: Release
+
+# Run by hand from the Actions tab: builds Brisk for macOS, Windows and
+# Linux and publishes them as a GitHub release.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (empty = v + the version in Cargo.toml)
+        required: false
+        default: ""
+      draft:
+        description: Save as a draft instead of publishing
+        type: boolean
+        default: false
+      prerelease:
+        description: Mark as a pre-release
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  prepare:
+    name: Pick the tag
+    # Releases come from the public repo only.
+    if: github.repository == 'JackW6809/brisk'
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$INPUT_TAG"
+          if [ -z "$tag" ]; then
+            tag="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          fi
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::A release called $tag already exists. Bump the version in Cargo.toml or give another tag."
+            exit 1
+          fi
+          # A tag that already exists (with no release yet) must be the
+          # commit being built, or the downloads wouldn't match its source.
+          git fetch --quiet origin "refs/tags/$tag:refs/tags/$tag" 2>/dev/null || true
+          if existing=$(git rev-parse --verify --quiet "refs/tags/$tag^{commit}"); then
+            if [ "$existing" != "$GITHUB_SHA" ]; then
+              echo "::error::Tag $tag already exists at $existing, not at $GITHUB_SHA. Run the workflow from that tag, or give another tag."
+              exit 1
+            fi
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build (${{ matrix.name }})
+    needs: prepare
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - name: macOS
+            os: macos-latest
+          - name: Windows
+            os: windows-latest
+          - name: Linux
+            # The oldest supported runner, so the binary runs on older glibc.
+            os: ubuntu-22.04
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - name: Build macOS app (Apple silicon and Intel)
+        if: runner.os == 'macOS'
+        env:
+          BRISK_TARGETS: aarch64-apple-darwin x86_64-apple-darwin
+        run: |
+          sh scripts/bundle_macos.sh
+          out="Brisk-$TAG-macos-universal.zip"
+          ditto -c -k --keepParent target/release/Brisk.app "$out"
+          echo "ASSET=$out" >> "$GITHUB_ENV"
+
+      - name: Build Windows exe
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --release --locked --bin brisk
+          $dir = "Brisk-$env:TAG-windows-x86_64"
+          New-Item -ItemType Directory $dir | Out-Null
+          Copy-Item target/release/brisk.exe, README.md, LICENSE-MIT, LICENSE-APACHE, THIRD-PARTY-NOTICES.md $dir
+          Compress-Archive -Path $dir -DestinationPath "$dir.zip"
+          "ASSET=$dir.zip" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build Linux binary
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release --locked --bin brisk
+          dir="Brisk-$TAG-linux-x86_64"
+          mkdir "$dir"
+          cp target/release/brisk README.md LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.md "$dir"
+          tar -czf "$dir.tar.gz" "$dir"
+          echo "ASSET=$dir.tar.gz" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ env.ASSET }}
+          if-no-files-found: error
+
+  release:
+    name: Publish the release
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          DRAFT: ${{ inputs.draft }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          cat > notes.md <<'NOTES'
+          ## Downloads
+
+          - **macOS** (Apple silicon and Intel): unzip and move `Brisk.app` to Applications. The app isn't notarised, so the first time, right-click it and choose **Open**.
+          - **Windows** (64-bit): unzip and run `brisk.exe`. SmartScreen may warn that the app is unrecognised: choose **More info**, then **Run anyway**.
+          - **Linux** (x86_64): untar and run `./brisk`. It needs Vulkan or OpenGL drivers.
+
+          `SHA256SUMS.txt` lists the checksum of each download.
+          NOTES
+          flags=""
+          [ "$DRAFT" = "true" ] && flags="$flags --draft"
+          [ "$PRERELEASE" = "true" ] && flags="$flags --prerelease"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Brisk $TAG" --notes-file notes.md --generate-notes $flags \
+            Brisk-* SHA256SUMS.txt
