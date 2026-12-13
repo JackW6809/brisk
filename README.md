@@ -47,6 +47,10 @@ cargo run --release -- --server 1 --at -0.1276,51.5072,17
 
 On a Mac, `scripts/bundle_macos.sh` builds a proper `Brisk.app` with its own Dock icon.
 
+### On Windows
+
+Install Rust with [rustup](https://rustup.rs) (the MSVC toolchain, which needs the Visual Studio C++ build tools), then use the same `cargo run --release -- --server 1`. Brisk keeps its settings in `%APPDATA%\Brisk` (what the docs call `~/.config/brisk`), and your sign-ins there are encrypted so only your Windows account can read them. Shortcuts use **Ctrl** where this page says `⌘`. "Show my location" isn't supported on Windows yet. The release build opens no console window; start it from a terminal and its commands (like `brisk sign-in`) still print there.
+
 ### Signing in to save edits
 
 You can browse without an account. To save, Brisk signs in to OpenStreetMap through your browser, like iD and JOSM, so it never sees your password. For now you register your own (free) OAuth app on openstreetmap.org first, which takes about two minutes:

@@ -1457,11 +1457,7 @@ impl App {
         if resp.drag_stopped() {
             let release = resp.interact_pointer_pos().or_else(|| ctx.input(|i| i.pointer.latest_pos()));
             self.lasso_end(ctx, release, rect);
-            if self.drag_scope.take().is_some() {
-                // Back to one map: rebuild it with the moved ways in place.
-                self.live_geo = None;
-                self.segs_rev = u64::MAX;
-            }
+            self.end_scoped_geometry();
             if self.drag.is_some() {
                 self.glow_from = ctx.input(|i| i.time);
             }
@@ -1924,11 +1920,19 @@ impl App {
     pub(super) fn cancel_drag(&mut self) {
         if let Some(d) = self.drag.take() {
             self.store.set_live(Entity::Node(d.before));
-            if self.drag_scope.take().is_some() {
-                self.live_geo = None;
-                self.segs_rev = u64::MAX;
-            }
+            self.end_scoped_geometry();
         }
+    }
+
+    /// Back to one map after a drag or a Move: rebuilds it with the moved
+    /// ways in place. The main map leaves those ways out, and a build on a
+    /// worker can take a second, so until it lands they are drawn from the
+    /// live copy, made again here from the data as it is now (where they
+    /// were dropped, or back where they started after a cancel).
+    pub(super) fn end_scoped_geometry(&mut self) {
+        let Some(scope) = self.drag_scope.take() else { return };
+        self.live_geo = self.origin.map(|origin| Arc::new(style::build_scoped(&self.store, origin, &self.features, &style::Scope { live: true, ..scope })));
+        self.segs_rev = u64::MAX;
     }
 
     /// Finishes the line or area being drawn.
@@ -2435,9 +2439,8 @@ impl eframe::App for App {
         self.poll_messages();
         self.frame_steps.push(("poll", ms_since(t)));
 
-        if self.drag.is_none() && self.moving.is_none() && self.drag_scope.take().is_some() {
-            self.live_geo = None;
-            self.segs_rev = u64::MAX;
+        if self.drag.is_none() && self.moving.is_none() {
+            self.end_scoped_geometry();
         }
         // A worker's map build (see below) that has finished.
         if self.build_job.as_ref().is_some_and(|j| j.handle.is_finished()) {
@@ -2466,6 +2469,8 @@ impl eframe::App for App {
                     std::thread::spawn(move || drop(old));
                 }
                 self.segs_rev = job.rev;
+                // The full map has the moved ways again: the live copy is done.
+                self.live_geo = None;
                 // Data that came in meanwhile (the last tiles) builds on a worker too.
                 self.build_again = job.rev != self.store.revision;
                 self.build_ms = ms;
@@ -2547,6 +2552,8 @@ impl eframe::App for App {
                 *self.label_cache.get_mut() = Some(labels);
                 self.refresh_points();
                 self.built_history = (self.store.undo.len(), self.store.redo.len());
+                // The full map has the moved ways again: the live copy is done.
+                self.live_geo = None;
                 self.build_ms = ms_since(b0);
                 self.frame_steps.push(("rebuild", self.build_ms));
                 self.segs_rev = self.store.revision;

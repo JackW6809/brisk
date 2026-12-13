@@ -22,6 +22,15 @@ const CANDIDATES: &[&str] = &[
     "/usr/share/fonts/truetype/noto/NotoSansHebrew-Regular.ttf",
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+    // Windows: arrows and symbols (the ⌘← labels), then Arabic and Hebrew,
+    // Chinese, Japanese, Korean, Indic and Thai.
+    "C:\\Windows\\Fonts\\seguisym.ttf",
+    "C:\\Windows\\Fonts\\segoeui.ttf",
+    "C:\\Windows\\Fonts\\msyh.ttc",
+    "C:\\Windows\\Fonts\\YuGothR.ttc",
+    "C:\\Windows\\Fonts\\malgun.ttf",
+    "C:\\Windows\\Fonts\\Nirmala.ttc",
+    "C:\\Windows\\Fonts\\leelawui.ttf",
 ];
 
 /// The fallback files that exist here, with the first one standing in
