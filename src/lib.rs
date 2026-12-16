@@ -107,6 +107,7 @@ pub mod pacing;
 pub mod osm;
 pub mod osmose;
 pub mod recent_presets;
+pub mod saved_comments;
 pub mod presets;
 pub mod region;
 pub mod review;

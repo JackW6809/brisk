@@ -46,6 +46,11 @@ pub struct Store {
     pub delete_notes: HashMap<ERef, String>,
 }
 
+/// An entity change as `commit` takes it.
+type NodeChange = (ERef, Option<Entity>);
+/// A chained loop: (way, walked backwards) in order, and its nodes.
+type LoopChain = (Vec<(Id, bool)>, Vec<Id>);
+
 impl Store {
     pub fn new() -> Self {
         Self { next_id: -1, ..Default::default() }
@@ -478,6 +483,21 @@ impl Store {
         Some(id)
     }
 
+    /// Adds the existing node `node` to `way` after position `index`, at
+    /// (`lon`, `lat`) (iD's actionAddMidpoint with a node that already
+    /// exists). Refuses a way that already has the node or a stale index.
+    pub fn add_node_to_way(&mut self, way: Id, index: usize, node: Id, lon: f64, lat: f64) -> bool {
+        let Some(mut w) = self.cur.ways.get(&way).cloned() else { return false };
+        let Some(mut n) = self.cur.nodes.get(&node).cloned() else { return false };
+        if index + 1 > w.nodes.len() || w.nodes.contains(&node) {
+            return false;
+        }
+        w.nodes.insert(index + 1, node);
+        (n.lon, n.lat) = (lon, lat);
+        self.commit("Add node to way", vec![(ERef::node(node), Some(Entity::Node(n))), (ERef::way(way), Some(Entity::Way(w)))]);
+        true
+    }
+
     /// Removes `id` from `ways` and returns the changes (ways left with
     /// fewer than two nodes are deleted, plus their orphaned nodes).
     fn detach_node_changes(&self, id: Id, out: &mut Vec<(ERef, Option<Entity>)>, gone: &mut HashSet<ERef>) {
@@ -832,12 +852,122 @@ impl Store {
     /// their angle and land on the circle; the others are spaced evenly
     /// between them, and nodes are added so no step exceeds `max_step_deg`.
     pub fn circularize(&mut self, wid: Id, max_step_deg: f64) -> Result<(), String> {
-        use crate::geo::{project, unproject};
         let w = self.cur.ways.get(&wid).cloned().ok_or("no such way")?;
         if !w.is_closed() {
             return Err("only closed ways can be made circular".into());
         }
         let ring: Vec<Id> = w.nodes[..w.nodes.len() - 1].to_vec();
+        let (mut changes, new_ring) = self.circle_ring(&ring, max_step_deg)?;
+        let mut w2 = w.clone();
+        w2.nodes = new_ring.clone();
+        w2.nodes.push(new_ring[0]);
+        changes.push((ERef::way(wid), Some(Entity::Way(w2))));
+        self.commit("Circularize", changes);
+        Ok(())
+    }
+
+    /// Circularize for the selected ways: one closed way, or several open
+    /// ways that join end to end into one closed loop (a roundabout split
+    /// at its junctions). Each way keeps its direction and end nodes.
+    pub fn circularize_ways(&mut self, wids: &[Id], max_step_deg: f64) -> Result<(), String> {
+        if let [wid] = wids {
+            return self.circularize(*wid, max_step_deg);
+        }
+        let (walk, ring) = self.chain_loop(wids)?;
+        let (mut changes, new_ring) = self.circle_ring(&ring, max_step_deg)?;
+        // The new ring starts at ring[0], the first node of the first way.
+        let pos = |n: Id| new_ring.iter().position(|&x| x == n).unwrap_or(0);
+        for (i, &(wid, rev)) in walk.iter().enumerate() {
+            let w = &self.cur.ways[&wid];
+            let (first, last) = if rev { (w.nodes[w.nodes.len() - 1], w.nodes[0]) } else { (w.nodes[0], w.nodes[w.nodes.len() - 1]) };
+            let (p0, p1) = (pos(first), if i + 1 == walk.len() { new_ring.len() } else { pos(last) });
+            let mut nodes: Vec<Id> = new_ring[p0..p1].to_vec();
+            nodes.push(last);
+            if rev {
+                nodes.reverse();
+            }
+            let mut w2 = w.clone();
+            w2.nodes = nodes;
+            changes.push((ERef::way(wid), Some(Entity::Way(w2))));
+        }
+        self.commit("Circularize", changes);
+        Ok(())
+    }
+
+    /// Can these ways be circularized as one loop? (A single closed way, or
+    /// several open ways joined end to end into a loop.)
+    pub fn ways_form_loop(&self, wids: &[Id]) -> bool {
+        match wids {
+            [wid] => self.cur.ways.get(wid).is_some_and(|w| w.is_closed()),
+            _ => self.chain_loop(wids).is_ok(),
+        }
+    }
+
+    /// Chains open ways end to end into one simple loop: the ways in walking
+    /// order (each flagged when walked against its own direction) and the
+    /// loop's nodes, without the repeated closing node.
+    fn chain_loop(&self, wids: &[Id]) -> Result<LoopChain, String> {
+        let bad = || "these ways don't join up into one loop".to_string();
+        let mut ways = Vec::new();
+        for id in wids {
+            if ways.iter().any(|w: &&Way| w.id == *id) {
+                return Err(bad());
+            }
+            let w = self.cur.ways.get(id).ok_or("a way is not loaded")?;
+            if w.is_closed() {
+                return Err("a closed way can't be combined with others".into());
+            }
+            if w.nodes.len() < 2 {
+                return Err(bad());
+            }
+            ways.push(w);
+        }
+        if ways.len() < 2 {
+            return Err(bad());
+        }
+        // Every node is in one way's middle, or is the end of exactly two.
+        let mut count: HashMap<Id, usize> = HashMap::new();
+        for w in &ways {
+            for n in &w.nodes {
+                *count.entry(*n).or_default() += 1;
+            }
+        }
+        for w in &ways {
+            let (a, b) = (w.nodes[0], w.nodes[w.nodes.len() - 1]);
+            if count[&a] != 2 || count[&b] != 2 {
+                return Err(bad());
+            }
+            if w.nodes[1..w.nodes.len() - 1].iter().any(|n| count[n] != 1) {
+                return Err(bad());
+            }
+        }
+        let mut walk = vec![(ways[0].id, false)];
+        let mut ring: Vec<Id> = ways[0].nodes[..ways[0].nodes.len() - 1].to_vec();
+        let start = ways[0].nodes[0];
+        let mut at = ways[0].nodes[ways[0].nodes.len() - 1];
+        while at != start {
+            let next = ways.iter().find(|w| !walk.iter().any(|(id, _)| *id == w.id) && (w.nodes[0] == at || w.nodes[w.nodes.len() - 1] == at));
+            let Some(w) = next else { return Err(bad()) };
+            let rev = w.nodes[0] != at;
+            let mut nodes = w.nodes.clone();
+            if rev {
+                nodes.reverse();
+            }
+            at = nodes[nodes.len() - 1];
+            nodes.pop();
+            ring.extend(nodes);
+            walk.push((w.id, rev));
+        }
+        if walk.len() != ways.len() {
+            return Err(bad());
+        }
+        Ok((walk, ring))
+    }
+
+    /// Fits `ring` (a loop's nodes, no repeated closing node) to a circle:
+    /// the node changes, and the new ring starting at the old first node.
+    fn circle_ring(&mut self, ring: &[Id], max_step_deg: f64) -> Result<(Vec<NodeChange>, Vec<Id>), String> {
+        use crate::geo::{project, unproject};
         if ring.len() < 3 {
             return Err("way too short".into());
         }
@@ -906,16 +1036,11 @@ impl Store {
                 new_ring.push(place(self, &mut changes, inner.get(m).copied(), a));
             }
         }
-        // Rotate so the way still starts at its original first node.
+        // Rotate so the ring still starts at its original first node.
         let first = ring[0];
         let p = new_ring.iter().position(|&n| n == first).unwrap_or(0);
         new_ring.rotate_left(p);
-        let mut w2 = w.clone();
-        w2.nodes = new_ring.clone();
-        w2.nodes.push(new_ring[0]);
-        changes.push((ERef::way(wid), Some(Entity::Way(w2))));
-        self.commit("Circularize", changes);
-        Ok(())
+        Ok((changes, new_ring))
     }
 
     /// Reverses a way's direction, flipping direction-dependent tags as
@@ -1584,6 +1709,85 @@ mod tests {
         assert!((aa - ab).abs() < 0.02);
         s.undo();
         assert_eq!(s.cur.ways[&20].nodes, vec![1, 2, 3, 4, 1]);
+    }
+
+    /// An irregular octagon (nodes 1..=8) as open ways, plus a side road at
+    /// node 3. `ways` are (id, nodes) pairs.
+    fn loop_store(ways: &[(Id, Vec<Id>)]) -> Store {
+        let mut g = Graph::default();
+        let d = 0.0002;
+        for i in 0..8u32 {
+            let a = f64::from(i) * std::f64::consts::TAU / 8.0;
+            let r = if i % 2 == 0 { d } else { 0.7 * d };
+            g.put(Entity::Node(Node { id: i as Id + 1, version: 1, lon: r * a.cos(), lat: r * a.sin(), tags: Tags::new() }));
+        }
+        g.put(Entity::Node(Node { id: 90, version: 1, lon: 3.0 * d, lat: 3.0 * d, tags: Tags::new() }));
+        g.put(Entity::Way(Way { id: 99, version: 1, nodes: vec![3, 90], tags: Tags::new() }));
+        for (id, nodes) in ways {
+            g.put(Entity::Way(Way { id: *id, version: 1, nodes: nodes.clone(), tags: Tags::new() }));
+        }
+        let mut s = Store::new();
+        s.merge_loaded(g);
+        s
+    }
+
+    fn check_split_loop(mut s: Store, ways: &[(Id, Vec<Id>)]) {
+        let ids: Vec<Id> = ways.iter().map(|w| w.0).collect();
+        assert!(s.ways_form_loop(&ids));
+        // The circle is centred on the mean of the old nodes.
+        let old: Vec<[f64; 2]> = (1..=8).map(|n| crate::geo::project(s.cur.nodes[&n].lon, s.cur.nodes[&n].lat)).collect();
+        let c = [old.iter().map(|p| p[0]).sum::<f64>() / 8.0, old.iter().map(|p| p[1]).sum::<f64>() / 8.0];
+        s.circularize_ways(&ids, 20.0).unwrap();
+        let mut ring = Vec::new();
+        for (id, old) in ways {
+            let w = &s.cur.ways[id];
+            assert_eq!((w.nodes[0], w.nodes[w.nodes.len() - 1]), (old[0], old[old.len() - 1]), "ends of way {id}");
+            assert!(w.nodes.len() >= old.len());
+            ring.extend(w.nodes.iter().copied());
+        }
+        // Every node of the loop sits on one circle.
+        ring.sort();
+        ring.dedup();
+        assert!(ring.len() > 18);
+        let pts: Vec<[f64; 2]> = ring.iter().map(|n| crate::geo::project(s.cur.nodes[n].lon, s.cur.nodes[n].lat)).collect();
+        let rs: Vec<f64> = pts.iter().map(|p| ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2)).sqrt()).collect();
+        let (mn, mx) = rs.iter().fold((f64::MAX, 0.0f64), |a, &r| (a.0.min(r), a.1.max(r)));
+        assert!(mx - mn < 0.05, "radius spread {}", mx - mn);
+        // The ways still join, and the side road still meets node 3.
+        assert!(s.ways_form_loop(&ids));
+        assert_eq!(s.cur.ways[&99].nodes, vec![3, 90]);
+        assert!(s.parent_ways(3).contains(&99));
+        s.undo();
+        for (id, old) in ways {
+            assert_eq!(&s.cur.ways[id].nodes, old);
+        }
+        assert!(s.undo.is_empty());
+    }
+
+    #[test]
+    fn circularize_split_loop() {
+        // Two ways, the second reversed.
+        let two = [(20, vec![1, 2, 3, 4, 5]), (21, vec![1, 8, 7, 6, 5])];
+        check_split_loop(loop_store(&two), &two);
+        // Four ways at each junction, some reversed and out of order.
+        let four = [(30, vec![1, 2, 3]), (31, vec![5, 4, 3]), (32, vec![5, 6, 7]), (33, vec![1, 8, 7])];
+        check_split_loop(loop_store(&four), &four);
+        let shuffled = [(33, vec![1, 8, 7]), (31, vec![5, 4, 3]), (30, vec![1, 2, 3]), (32, vec![5, 6, 7])];
+        check_split_loop(loop_store(&shuffled), &shuffled);
+    }
+
+    #[test]
+    fn circularize_ways_refuses_bad_selections() {
+        let ways = [(20, vec![1, 2, 3, 4, 5]), (21, vec![5, 6, 7]), (22, vec![1, 2, 3, 4, 5, 6, 7, 8, 1])];
+        let mut s = loop_store(&ways);
+        // Doesn't close.
+        assert!(!s.ways_form_loop(&[20, 21]));
+        assert!(s.circularize_ways(&[20, 21], 20.0).is_err());
+        // A closed way can't join others.
+        assert!(s.circularize_ways(&[20, 22], 20.0).is_err());
+        assert!(s.circularize_ways(&[22, 22], 20.0).is_err());
+        assert!(s.circularize_ways(&[20, 404], 20.0).is_err());
+        assert!(s.undo.is_empty());
     }
 
     #[test]

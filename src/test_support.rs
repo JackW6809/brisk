@@ -1,5 +1,5 @@
 //! Helpers for tests that drive a cookie session: a scratch directory, a
-//! fake HTTP server and a counting sign-in helper command (Unix only).
+//! fake HTTP server and a counting sign-in helper command.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -29,6 +29,14 @@ pub fn scratch_dir(tag: &str) -> PathBuf {
 pub fn counting_helper(counter: &std::path::Path, head: &str, tail: &str) -> String {
     let c = counter.display();
     format!("echo x >> {c}; printf '{head}run%s{tail}' \"$(wc -l < {c} | tr -d ' ')\"")
+}
+
+/// Count the lines with find, then print the helper's reply through cmd.
+#[cfg(windows)]
+pub fn counting_helper(counter: &std::path::Path, head: &str, tail: &str) -> String {
+    let c = counter.display();
+    let tail = tail.replace('\n', "&echo(");
+    format!(r#"echo x>>"{c}"&for /f %n in ('find /v /c "" ^< "{c}"') do @echo {head}run%n{tail}"#)
 }
 
 /// How many times a `counting_helper` (or any helper appending to

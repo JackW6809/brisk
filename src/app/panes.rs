@@ -122,7 +122,9 @@ impl App {
             Pane::Help => self.pane_help(ui),
             Pane::Plugin(id) => self.with_plugins(|p, app| {
                 if p.panes().iter().any(|s| s.id == id) {
+                    let t = std::time::Instant::now();
                     p.pane_ui(id, app, ui);
+                    app.prof("p-pane", t.elapsed().as_secs_f32() * 1000.0);
                 }
             }),
         }
@@ -381,6 +383,187 @@ impl App {
         all.into_iter().find(|(k, _)| *k == v).map_or(v.to_string(), |(_, l)| l.to_string())
     }
 
+    /// A drop-down of saved comments: pick one to use it, drag to arrange, × to delete.
+    fn saved_comments_ui(&mut self, ui: &mut egui::Ui) {
+        use crate::saved_comments as sc;
+        let mut list = sc::effective(&self.saved_comments);
+        let mut changed = false;
+        let mut pick: Option<String> = None;
+        let mut remove = None;
+        let mut mv: Option<(usize, usize)> = None;
+        // The row being edited and its text; `commit` is set when the edit ends with Enter or a click away.
+        let mut ed = self.editing_comment.take();
+        let mut commit: Option<(usize, String)> = None;
+        let n = list.len();
+        let shown = egui::ComboBox::from_id_salt("saved_comments")
+            .selected_text(RichText::new("Saved comments…").color(ui.visuals().weak_text_color()))
+            .width(ui.available_width())
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show_ui(ui, |ui| {
+                let row_h = ui.spacing().interact_size.y;
+                let mut rects: Vec<egui::Rect> = Vec::with_capacity(n);
+                let mut dragging: Option<usize> = None;
+                let mut dropped = false;
+                for (i, c) in list.iter().enumerate() {
+                    if ed.as_ref().is_some_and(|(j, _)| *j == i) {
+                        let (_, text) = ed.as_mut().expect("checked above");
+                        // Esc cancels; taking it keeps the popup open.
+                        let esc = ui.input_mut(|inp| inp.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                        let r = ui.add_sized(
+                            egui::vec2(ui.available_width(), row_h),
+                            egui::TextEdit::singleline(text).margin(egui::Margin::symmetric(4, 2)),
+                        );
+                        rects.push(r.rect);
+                        if esc {
+                            ed = None;
+                        } else if r.lost_focus() {
+                            commit = ed.take();
+                        } else if !r.has_focus() {
+                            r.request_focus();
+                        }
+                        continue;
+                    }
+                    let (rect, resp) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), row_h),
+                        egui::Sense::click_and_drag(),
+                    );
+                    rects.push(rect);
+                    // Allocated after the row, so it wins where they overlap.
+                    let x_rect = egui::Rect::from_min_size(
+                        egui::pos2(rect.right() - row_h, rect.top()),
+                        egui::vec2(row_h, row_h),
+                    );
+                    let x_resp = ui.interact(x_rect, resp.id.with("delete"), egui::Sense::click());
+                    let e_rect = x_rect.translate(egui::vec2(-row_h, 0.0));
+                    let e_resp = ui.interact(e_rect, resp.id.with("edit"), egui::Sense::click());
+                    if resp.dragged() {
+                        dragging = Some(i);
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    } else if x_resp.hovered() || e_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    } else if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                    }
+                    if resp.drag_stopped() {
+                        dragging = Some(i);
+                        dropped = true;
+                    }
+                    let hot = resp.hovered() || x_resp.hovered() || e_resp.hovered() || resp.dragged();
+                    let painter = ui.painter().with_clip_rect(rect);
+                    if hot {
+                        painter.rect_filled(rect, 2.0, ui.visuals().widgets.hovered.weak_bg_fill);
+                    }
+                    let color = if hot { ui.visuals().strong_text_color() } else { ui.visuals().text_color() };
+                    let text_rect = egui::Rect::from_min_max(rect.min, egui::pos2(e_rect.left(), rect.bottom()));
+                    let drawn = painter.with_clip_rect(text_rect).text(
+                        egui::pos2(rect.left() + 4.0, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        c,
+                        egui::TextStyle::Button.resolve(ui.style()),
+                        color,
+                    );
+                    // A comment cut off at the × (or past its first line) shows in full on hover.
+                    let cut = drawn.right() > text_rect.right() || drawn.height() > rect.height();
+                    let resp = if cut && !resp.dragged() { resp.on_hover_text(c) } else { resp };
+                    if hot {
+                        let xc = if x_resp.hovered() { ui.visuals().strong_text_color() } else { ui.visuals().weak_text_color() };
+                        painter.text(
+                            x_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "×",
+                            egui::TextStyle::Button.resolve(ui.style()),
+                            xc,
+                        );
+                    }
+                    if hot {
+                        let ec = if e_resp.hovered() { ui.visuals().strong_text_color() } else { ui.visuals().weak_text_color() };
+                        painter.text(
+                            e_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "✏",
+                            egui::TextStyle::Button.resolve(ui.style()),
+                            ec,
+                        );
+                    }
+                    if e_resp.on_hover_text("Edit").clicked() {
+                        ed = Some((i, c.clone()));
+                    } else if x_resp.on_hover_text("Delete this saved comment").clicked() {
+                        remove = Some(i);
+                    } else if resp.clicked() {
+                        pick = Some(c.clone());
+                        // A ComboBox popup is no menu, so `close_menu` would do nothing here.
+                        ui.memory_mut(|m| m.close_popup());
+                    }
+                }
+                if let (Some(from), Some(first), Some(last)) = (dragging, rects.first(), rects.last()) {
+                    let list_rect = egui::Rect::from_min_max(first.min, last.max);
+                    let ptr = ui.input(|i| i.pointer.latest_pos());
+                    // Only over the list: releasing elsewhere cancels.
+                    let before = ptr
+                        // Only the visible part: a scrolled list has rows outside the popup.
+                        .filter(|p| list_rect.expand2(egui::vec2(0.0, row_h * 0.5)).intersect(ui.clip_rect()).contains(*p))
+                        .map(|p| rects.iter().filter(|r| r.center().y < p.y).count());
+                    if let Some(before) = before {
+                        if dropped {
+                            mv = Some((from, before));
+                        } else if sc::drop_changes_order(from, before) {
+                            let y = if before < rects.len() { rects[before].top() } else { list_rect.bottom() };
+                            ui.painter().hline(
+                                list_rect.x_range(),
+                                y,
+                                egui::Stroke::new(2.0_f32, ui.visuals().selection.bg_fill),
+                            );
+                        }
+                    }
+                }
+                if list.is_empty() {
+                    ui.weak("No saved comments");
+                }
+                ui.separator();
+                let can = sc::can_add(&list, &self.comment);
+                if ui.add_enabled(can, egui::Button::new("Save current comment")).clicked() {
+                    sc::add(&mut list, &self.comment);
+                    changed = true;
+                }
+                if !sc::is_default(&list) && ui.button("Restore defaults").clicked() {
+                    list = sc::defaults();
+                    changed = true;
+                }
+            });
+        // Editing only lasts while the list is open. A click outside closes the
+        // list before the text box reports losing focus, so that saves the edit
+        // too (Esc has already dropped `ed`).
+        if shown.inner.is_some() {
+            self.editing_comment = ed;
+        } else {
+            self.editing_comment = None;
+            commit = commit.or(ed);
+        }
+        let committed = commit.is_some_and(|(i, text)| sc::replace(&mut list, i, &text));
+        if committed {
+            changed = true;
+            // Indices may have moved: let the next click start over.
+            remove = None;
+            mv = None;
+            self.editing_comment = None;
+        }
+        if let Some(i) = remove {
+            sc::remove(&mut list, i);
+            changed = true;
+        }
+        if let Some((from, before)) = mv {
+            sc::move_before(&mut list, from, before);
+            changed = true;
+        }
+        if let Some(c) = pick {
+            self.comment = c;
+        }
+        if changed {
+            // Back to the built-in list: store nothing, so later defaults show.
+            self.saved_comments = if sc::is_default(&list) { None } else { Some(list) };
+        }
+    }
+
     fn sources_ui(&mut self, ui: &mut egui::Ui) {
         let presets = self.source_presets();
         let label = |v: &str| presets.iter().find(|(k, _)| k == v).map_or(v.to_string(), |(_, l)| l.to_string());
@@ -529,6 +712,7 @@ impl App {
         }
         ui.add_space(8.0);
         ui.label(RichText::new("Changeset comment").strong());
+        self.saved_comments_ui(ui);
         ui.add(
             egui::TextEdit::multiline(&mut self.comment)
                 .hint_text("Briefly describe your changes")
@@ -548,6 +732,8 @@ impl App {
         }
         ui.label(RichText::new("Sources").strong());
         self.sources_ui(ui);
+        ui.checkbox(&mut self.keep_upload_settings, "Keep comment and sources for the next upload")
+            .on_hover_text("After an upload, keep the comment and the sources filled in, so you can split a long editing session into several changesets. The live-database confirmation is still asked every time.");
         ui.add_space(6.0);
         if s.live {
             ui.checkbox(&mut self.confirm_live, "I confirm this uploads to the live OpenStreetMap database");

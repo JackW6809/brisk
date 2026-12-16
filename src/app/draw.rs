@@ -323,11 +323,44 @@ impl App {
         }
     }
 
+    /// The snap target of a dragged node: the hover glow (yellow, as iD
+    /// shows it) round a node that it would connect to or on a way it would
+    /// join, with the vertex dot at the place it lands. A node it can't
+    /// connect to is ringed in red.
+    fn draw_drag_target(&self, painter: &egui::Painter, rect: Rect) {
+        const GLOW: Color32 = Color32::from_rgba_premultiplied(130, 115, 0, 130);
+        let dot = |at: Pos2| painter.circle(at, 5.0_f32, Color32::WHITE, Stroke::new(1.5_f32, Color32::from_gray(30)));
+        match &self.drag_target {
+            Some(DragTarget::Node { id, blocked }) => {
+                let Some(p) = self.node_world(*id) else { return };
+                let at = self.cam.to_screen(p, rect);
+                match blocked {
+                    None => {
+                        painter.circle_filled(at, 13.0, GLOW);
+                    }
+                    Some(_) => {
+                        painter.circle(at, 13.0, Color32::from_rgba_unmultiplied(255, 80, 80, 90), Stroke::new(2.0_f32, Color32::from_rgb(255, 80, 80)));
+                    }
+                }
+                dot(at);
+            }
+            Some(DragTarget::Way { way, at, .. }) => {
+                let road = self.store.cur.ways.get(way).is_some_and(|w| w.tags.contains_key("highway") || w.tags.contains_key("FRC"));
+                glow_line(painter, &self.way_screen(*way, rect), if road { 24.0 } else { 18.0 }, GLOW);
+                dot(self.cam.to_screen(*at, rect));
+            }
+            None => {}
+        }
+    }
+
     pub(super) fn draw_overlay(&self, painter: &egui::Painter, rect: Rect) {
         if let Some(Hit::Segment(w, _, _)) = self.hover {
             if Some(w) != self.selected_way()
                 && self.cam.zoom >= 16.0 {
-                    for p in self.way_screen(w, rect) {
+                    // Only its main nodes: shape vertices wait until the
+                    // road is selected.
+                    let ids = self.store.cur.ways.get(&w).map(|x| x.nodes.as_slice()).unwrap_or_default();
+                    for p in ids.iter().filter(|id| !self.shape_vertex(**id)).filter_map(|id| self.node_world(*id)).map(|q| self.cam.to_screen(q, rect)) {
                         painter.circle(p, 3.0_f32, Color32::WHITE, Stroke::new(1.0_f32, Color32::from_gray(40)));
                     }
                 }
@@ -361,6 +394,7 @@ impl App {
                 }
             }
         }
+        self.draw_drag_target(painter, rect);
         if let Mode::DrawLine { last: Some(last), way, area } = self.mode {
             let stroke = Stroke::new(2.0_f32, Color32::from_rgb(255, 80, 80));
             let shift = painter.ctx().input(|i| i.modifiers.shift);

@@ -19,6 +19,8 @@ enum MergePlan {
     Join(Vec<Id>),
     /// Merge these points into this way.
     Points(Vec<Id>, Id),
+    /// Connect these nodes into one, at the last one's place.
+    Nodes(Vec<Id>),
 }
 
 impl App {
@@ -98,11 +100,22 @@ impl App {
         Some(Item { op: Op::Rotate, disabled, tip: "Rotate this feature around its center point." })
     }
 
-    /// The menu for a multi-selection: Merge, Rotate and Delete.
+    /// The menu for a multi-selection: Circularize (ways), Merge, Rotate and Delete.
     pub(super) fn multi_menu_items(&self) -> Vec<Item> {
         let refs = self.multi.clone();
         let big = refs.iter().any(|r| self.too_large(*r));
         let mut out = Vec::new();
+        if refs.iter().all(|r| r.kind == Kind::Way) {
+            let wids = self.selected_ways();
+            let disabled = if !self.store.ways_form_loop(&wids) {
+                Some("These can't be made circular because they don't form a loop.".into())
+            } else if big {
+                Some("These can't be made circular because not enough of them are currently visible.".into())
+            } else {
+                None
+            };
+            out.push(Item { op: Op::Circularize, disabled, tip: "Make these round." });
+        }
         if self.osm_ops_here() {
             let disabled = self.merge_plan(&refs).err();
             out.push(Item { op: Op::Merge, disabled, tip: "Merge these features." });
@@ -140,6 +153,7 @@ impl App {
             }
         }
         match op {
+            Op::Circularize => self.circularize_selected(),
             Op::Merge => self.merge_selection(),
             Op::Rotate => self.start_rotate(self.multi.clone()),
             Op::Delete => self.delete_multi(),
@@ -148,7 +162,8 @@ impl App {
     }
 
     /// What Merge would do with `refs`, or why it can't (iD's wording):
-    /// join lines if it can, else merge points into a line or area.
+    /// join lines if it can, else merge points into a line or area, else
+    /// connect nodes.
     fn merge_plan(&self, refs: &[ERef]) -> Result<MergePlan, String> {
         let not_eligible = || "These features can't be merged.".to_string();
         if refs.len() < 2 {
@@ -160,6 +175,13 @@ impl App {
         if ways.len() == refs.len() {
             return match self.store.join_blocked(&ways) {
                 None => Ok(MergePlan::Join(ways)),
+                Some(why) => Err(why),
+            };
+        }
+        if refs.len() >= 2 && refs.iter().all(|r| r.kind == Kind::Node) {
+            let nodes: Vec<Id> = refs.iter().map(|r| r.id).collect();
+            return match self.store.connect_blocked(&nodes) {
+                None => Ok(MergePlan::Nodes(nodes)),
                 Some(why) => Err(why),
             };
         }
@@ -190,6 +212,10 @@ impl App {
             MergePlan::Points(points, way) => self.store.merge_points(&points, way).map(|()| {
                 self.set_selection(vec![ERef::way(way)]);
                 format!("Merged {} point(s) into way {way}", points.len())
+            }),
+            MergePlan::Nodes(nodes) => self.store.connect(&nodes).map(|n| {
+                self.set_selection(vec![ERef::node(n)]);
+                format!("Connected {} nodes", nodes.len())
             }),
         };
         self.status = done.unwrap_or_else(|e| e);

@@ -119,6 +119,32 @@ pub(crate) struct Drag {
     inserted: bool,
 }
 
+/// Where a dragged node would land if let go now (iD's drag snapping).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum DragTarget {
+    /// Another node: they connect. `blocked` is why they can't, if so.
+    Node { id: Id, blocked: Option<String> },
+    /// A way's segment (between nodes `seg` and `seg + 1`), at the snapped point.
+    Way { way: Id, seg: u32, at: [f64; 2] },
+}
+
+/// What a dragged node snaps to: a node over a way's segment, and nothing
+/// at all while Alt (Option) is held, as in iD.
+fn choose_snap(node: Option<Id>, segment: impl FnOnce() -> Option<(Id, u32, [f64; 2])>, alt: bool) -> Option<SnapPick> {
+    if alt {
+        return None;
+    }
+    match node {
+        Some(id) => Some(SnapPick::Node(id)),
+        None => segment().map(|(way, seg, at)| SnapPick::Way(way, seg, at)),
+    }
+}
+
+enum SnapPick {
+    Node(Id),
+    Way(Id, u32, [f64; 2]),
+}
+
 /// Address points (dot points) show from zoom 17.
 const APT_MIN_ZOOM: f64 = 17.0;
 
@@ -326,6 +352,8 @@ pub struct App {
     shot_stack: bool,
     pub(crate) pointer_world: Option<[f64; 2]>,
     pub(crate) drag: Option<Drag>,
+    /// What the node being dragged would connect to or join if dropped now.
+    pub(crate) drag_target: Option<DragTarget>,
     /// Lock Geometry: dragging on the map never moves a
     /// point or line, it only pans.
     pub(crate) geometry_locked: bool,
@@ -354,6 +382,12 @@ pub struct App {
     /// The feature types chosen last, for the type picker.
     pub recent_presets: crate::recent_presets::RecentPresets,
     pub(crate) comment: String,
+    /// The user's saved comments; `None` means the built-in ones.
+    pub(crate) saved_comments: Option<Vec<String>>,
+    /// A saved comment being edited in the list: its index and the text so far.
+    pub(crate) editing_comment: Option<(usize, String)>,
+    /// Keep the comment and sources after an upload (to split a long session into changesets).
+    pub(crate) keep_upload_settings: bool,
     /// The value of the source tag added to edits.
     pub source_tag: String,
     /// Text typed into the Sources "Add…" box.
@@ -513,6 +547,25 @@ impl App {
 
     /// Runs `f` on each plugin with `&mut App`. The plugins are taken out of
     /// the app for the duration, so a hook sees no plugins on `app` itself.
+    /// Whether BRISK_PROF is set (read once). Plugins check this before
+    /// timing their own steps.
+    pub fn prof_on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("BRISK_PROF").is_some())
+    }
+
+    /// Adds a named step (milliseconds) to this frame's BRISK_PROF line.
+    pub fn prof(&mut self, name: &'static str, ms: f32) {
+        self.frame_steps.push((name, ms));
+    }
+
+    /// `with_plugins`, timed as a step of this name.
+    fn with_plugins_timed(&mut self, name: &'static str, f: impl FnMut(&mut dyn crate::plugin::Plugin, &mut App)) {
+        let t = Instant::now();
+        self.with_plugins(f);
+        self.frame_steps.push((name, ms_since(t)));
+    }
+
     pub fn with_plugins(&mut self, mut f: impl FnMut(&mut dyn crate::plugin::Plugin, &mut App)) {
         let mut plugins = std::mem::take(&mut self.plugins);
         for p in plugins.iter_mut() {
@@ -578,6 +631,7 @@ impl App {
             hover: None,
             pointer_world: None,
             drag: None,
+            drag_target: None,
             geometry_locked: false,
             view_hist: Default::default(),
             ruler: Default::default(),
@@ -654,6 +708,9 @@ impl App {
                 Some((refs?, opts.search.clone()))
             }),
             comment: String::new(),
+            saved_comments: None,
+            editing_comment: None,
+            keep_upload_settings: false,
             source_tag: String::new(),
             source_custom: String::new(),
             turn_from: opts.turn_from.and_then(|nb| opts.select.as_deref()?.strip_prefix("node/")?.parse().ok().map(|n| (n, nb))),
@@ -862,6 +919,14 @@ impl App {
         self.status = format!("Loaded tile {tile:?}: {n} new entities in {ms} ms");
     }
 
+    /// Clears what the next changeset starts from, unless the user ticked "keep".
+    /// (The sources are never cleared by an upload, so only the comment goes.)
+    fn after_upload_reset(&mut self) {
+        if !self.keep_upload_settings {
+            self.comment.clear();
+        }
+    }
+
     fn reset_data(&mut self) {
         // A move in progress is put back before the store is cleared or swapped.
         self.finish_move(false);
@@ -1020,7 +1085,7 @@ impl App {
                                     if skipped.len() > 5 { format!(" and {} more", skipped.len() - 5) } else { String::new() }
                                 ));
                             }
-                            self.comment.clear();
+                            self.after_upload_reset();
                             self.confirm_live = false;
                             self.reset_data();
                         }
@@ -1039,7 +1104,7 @@ impl App {
                                 Some(b) => b.saved_message(&server, &tx, &status),
                                 None => format!("Saved to {}: {tx} {status}", server.name),
                             };
-                            self.comment.clear();
+                            self.after_upload_reset();
                             self.confirm_live = false;
                             self.reset_data();
                             self.deselect();
@@ -1073,8 +1138,6 @@ impl App {
         }
     }
 
-    /// Nodes the pointer can grab: points, vertices of the selected or
-    /// hovered way, the selected node, or any vertex at zoom 18+.
     /// Is this way drawn (not in a hidden feature group)?
     fn way_shown(&self, id: Id) -> bool {
         // New features always show, so their group can't hide your own work.
@@ -1092,13 +1155,17 @@ impl App {
         let run = |app: &Self, scope| {
             app.plugins.iter().find_map(|p| p.validate(app, scope)).unwrap_or_else(|| crate::validate::validate(&app.store, scope))
         };
+        let t = Instant::now();
         self.issues = run(self, self.issue_scope);
+        self.frame_steps.push(("p-issues", ms_since(t)));
         if self.dataset().is_none_or(|d| d.outdated_tags()) {
             self.add_outdated_issues();
         }
         // What the plugins add (warnings on edited ways, so they reach
         // the Save list through the edited-feature pass).
+        let t = Instant::now();
         let extra: Vec<crate::validate::Issue> = self.plugins.iter().flat_map(|p| p.extra_issues(self)).collect();
+        self.frame_steps.push(("p-extra-issues", ms_since(t)));
         self.issues.extend(extra);
         self.save_issues = if self.issue_scope == crate::validate::Scope::Edited {
             self.issues.clone()
@@ -1179,23 +1246,44 @@ impl App {
         pw.iter().any(|w| self.way_shown(*w))
     }
 
-    fn grabbable(&self, id: Id) -> bool {
+    /// A vertex that only shapes a road: one parent way, not that way's
+    /// first or last node, and no tags. Everything else (junctions, way ends,
+    /// tagged vertices, lone points) is a main node.
+    fn shape_vertex(&self, id: Id) -> bool {
         let pw = self.store.parent_ways(id);
-        if pw.is_empty() || self.selected == Some(ERef::node(id)) || self.cam.zoom >= 18.0 {
+        let [w] = pw else { return false };
+        if self.store.cur.nodes.get(&id).is_none_or(|n| !n.tags.is_empty()) {
+            return false;
+        }
+        self.store.cur.ways.get(w).is_some_and(|way| way.nodes.first() != Some(&id) && way.nodes.last() != Some(&id))
+    }
+
+    /// Is a shape vertex open to the pointer: the node itself, its way, or
+    /// another vertex of its way is selected? So after picking one vertex
+    /// you can go straight on to its neighbours.
+    fn shape_open(&self, id: Id) -> bool {
+        if self.selected == Some(ERef::node(id)) {
             return true;
         }
-        let hovered_way = match self.hover {
-            Some(Hit::Segment(w, _, _)) => Some(w),
-            _ => None,
-        };
-        pw.iter().any(|w| Some(*w) == self.selected_way() || Some(*w) == hovered_way)
+        let sel_node = self.selected.filter(|r| r.kind == Kind::Node).map(|r| r.id);
+        self.store.parent_ways(id).iter().any(|w| {
+            Some(*w) == self.selected_way() || sel_node.is_some_and(|n| self.store.parent_ways(n).contains(w))
+        })
+    }
+
+    /// Nodes the pointer can grab: main nodes (junctions, way ends, tagged
+    /// vertices, points) and shape vertices once their road is open (see
+    /// [`Self::shape_open`]). Until then a click on a road picks the road.
+    fn grabbable(&self, id: Id) -> bool {
+        !self.shape_vertex(id) || self.shape_open(id)
     }
 
     /// Nodes a press-and-drag moves. Anything else pans, so a pan that
     /// starts on a road when zoomed out never drags its vertices by
     /// accident: there only the selected node, the selected way's vertices
-    /// and lone points move. From z18, where every vertex is drawn, any
-    /// shown node moves straight away, as in iD.
+    /// and lone points move. From z18 any shown main node moves straight
+    /// away, as in iD; a shape vertex only once its road is open (see
+    /// [`Self::shape_open`]).
     /// Hidden features (Map features toggles) can never be grabbed.
     fn draggable(&self, id: Id) -> bool {
         if !self.node_shown(id) {
@@ -1203,6 +1291,9 @@ impl App {
         }
         if self.only_reference(id) {
             return false;
+        }
+        if self.shape_vertex(id) {
+            return self.shape_open(id);
         }
         if self.cam.zoom >= 18.0 || self.selected == Some(ERef::node(id)) || self.store.parent_ways(id).is_empty() {
             return true;
@@ -1465,10 +1556,22 @@ impl App {
         }
         if resp.dragged_by(egui::PointerButton::Primary) {
             self.lasso_drag(ctx, resp.interact_pointer_pos(), rect);
-            if let Some(d) = &self.drag {
+            if let Some(node) = self.drag.as_ref().map(|d| d.node) {
                 if let Some(p) = resp.interact_pointer_pos() {
-                    let (lon, lat) = unproject(self.cam.to_world(p, rect));
-                    let mut n = self.store.cur.nodes[&d.node].clone();
+                    let w = self.cam.to_world(p, rect);
+                    self.update_drag_target(node, w, ctx.input(|i| i.modifiers.alt));
+                    ctx.set_cursor_icon(match &self.drag_target {
+                        Some(DragTarget::Node { blocked: Some(_), .. }) => egui::CursorIcon::NotAllowed,
+                        _ => egui::CursorIcon::Grabbing,
+                    });
+                    // Over a target the node jumps onto it, as in iD.
+                    let at = match &self.drag_target {
+                        Some(DragTarget::Node { id, .. }) => self.node_world(*id).unwrap_or(w),
+                        Some(DragTarget::Way { at, .. }) => *at,
+                        None => w,
+                    };
+                    let (lon, lat) = unproject(at);
+                    let mut n = self.store.cur.nodes[&node].clone();
                     n.lon = lon;
                     n.lat = lat;
                     self.store.set_live(Entity::Node(n));
@@ -1495,7 +1598,15 @@ impl App {
                 // The selection stays as it was (usually the road): only a
                 // click selects a point, not dragging it.
                 self.status = if d.inserted { "Added node to way" } else { "Moved node" }.into();
+                // As in iD, dropping the node on another node connects them,
+                // and on a road's segment adds it to that road: what the
+                // drag showed is what happens.
+                let target = self.drag_target.take();
+                if let Some(t) = target {
+                    self.drop_node_on_target(d.node, t, moved || d.inserted);
+                }
             }
+            self.drag_target = None;
             self.panning = false;
         }
 
@@ -1555,7 +1666,15 @@ impl App {
 
     /// Lets the plugins draw in one slot of the map's drawing order.
     fn draw_plugins(&mut self, slot: DrawSlot, ctx: &egui::Context, painter: &egui::Painter, rect: Rect, hover: Option<Pos2>) {
-        self.with_plugins(|p, app| p.draw(slot, app, ctx, painter, rect, hover));
+        let name = match slot {
+            DrawSlot::Imagery => "p-imagery",
+            DrawSlot::OverImagery => "p-over-imagery",
+            DrawSlot::OverPins => "p-over-pins",
+            DrawSlot::Top => "p-top",
+            DrawSlot::OverControls => "p-over-controls",
+            DrawSlot::OverMenu => "p-over-menu",
+        };
+        self.with_plugins_timed(name, |p, app| p.draw(slot, app, ctx, painter, rect, hover));
     }
 
     /// Offers a map click to the plugins, in order, until one takes it.
@@ -1919,6 +2038,62 @@ impl App {
             && self.loaded.values().any(|s| *s == TileLoad::Loading)
     }
 
+    /// Finds what the dragged `node` snaps to with the pointer at `w` and
+    /// keeps it in `drag_target`. The index still has the places from before
+    /// the drag, so the node itself and the ways it is on are left out. A
+    /// blocked reason is worked out only when the target node changes.
+    fn update_drag_target(&mut self, node: Id, w: [f64; 2], alt: bool) {
+        let tol = self.tol();
+        let parents = self.store.parent_ways(node).to_vec();
+        let near = self.index.nearest_node(w, tol, |id| id != node && self.node_editable(id));
+        let seg = || match self.index.nearest_segment(&self.store, w, tol, |x| self.way_editable(x) && !parents.contains(&x)) {
+            Some(Hit::Segment(way, i, q)) => Some((way, i, q)),
+            _ => None,
+        };
+        let next = choose_snap(near, seg, alt).map(|p| match p {
+            SnapPick::Node(id) => match &self.drag_target {
+                Some(DragTarget::Node { id: old, blocked }) if *old == id => DragTarget::Node { id, blocked: blocked.clone() },
+                _ => DragTarget::Node { id, blocked: self.store.connect_blocked(&[node, id]) },
+            },
+            SnapPick::Way(way, seg, at) => DragTarget::Way { way, seg, at },
+        });
+        if next != self.drag_target {
+            if let Some(DragTarget::Node { blocked: Some(why), .. }) = &next {
+                self.status = why.clone();
+            }
+            self.drag_target = next;
+        }
+    }
+
+    /// A node was just dropped on `target`: connects it to that node, or
+    /// adds it to that way's segment (iD's drag-node behaviour). The drag's
+    /// move (`after_move`) is the last undo step and the result joins it as one
+    /// step; with no move it is a step of its own. A
+    /// target that can't connect leaves the node moved, with the reason.
+    fn drop_node_on_target(&mut self, node: Id, target: DragTarget, after_move: bool) {
+        match target {
+            DragTarget::Node { id, blocked: None } => match self.store.connect(&[node, id]) {
+                Ok(_) => {
+                    if after_move {
+                        self.store.merge_last_two("Connect");
+                    }
+                    self.status = "Connected the node".into();
+                }
+                Err(why) => self.status = why,
+            },
+            DragTarget::Node { blocked: Some(why), .. } => self.status = why,
+            DragTarget::Way { way, seg, at } => {
+                let (lon, lat) = unproject(at);
+                if self.store.add_node_to_way(way, seg as usize, node, lon, lat) {
+                    if after_move {
+                        self.store.merge_last_two("Add node to way");
+                    }
+                    self.status = "Added the node to the way".into();
+                }
+            }
+        }
+    }
+
     /// Splits the map for a drag: everything but `node` and its ways is
     /// built once now; the drag rebuilds only those each frame.
     fn start_drag_geometry(&mut self, node: Id) {
@@ -1944,6 +2119,7 @@ impl App {
 
     /// Puts a node being dragged back where it was, with no edit.
     pub(super) fn cancel_drag(&mut self) {
+        self.drag_target = None;
         if let Some(d) = self.drag.take() {
             self.store.set_live(Entity::Node(d.before));
             self.end_scoped_geometry();
@@ -2009,11 +2185,22 @@ impl App {
     }
 
     fn circularize_selected(&mut self) {
-        if let Some(wid) = self.selected_way() {
-            self.status = match self.store.circularize(wid, 20.0) {
+        let wids = self.selected_ways();
+        if !wids.is_empty() {
+            self.status = match self.store.circularize_ways(&wids, 20.0) {
                 Ok(()) => "Made circular (junctions kept on the circle)".into(),
                 Err(e) => format!("Circularize: {e}"),
             };
+        }
+    }
+
+    /// The selection's ways, when it is only ways (else none).
+    pub(super) fn selected_ways(&self) -> Vec<Id> {
+        let sel = self.selection();
+        if sel.iter().all(|r| r.kind == Kind::Way) {
+            sel.iter().map(|r| r.id).collect()
+        } else {
+            Vec::new()
         }
     }
 
@@ -2053,7 +2240,7 @@ impl App {
             )
         });
         let ku = ctx.input(|i| i.modifiers.is_none() && i.key_pressed(Key::U));
-        self.with_plugins(|p, app| p.keys(app, ctx));
+        self.with_plugins_timed("p-keys", |p, app| p.keys(app, ctx));
         for (pressed, pane) in [(kb, Pane::Background), (kf, Pane::MapData), (ku, Pane::Features), (ki, Pane::Issues), (kh, Pane::Help)] {
             if pressed {
                 self.toggle_pane(pane);
@@ -2121,6 +2308,8 @@ impl App {
                         self.run_op(op, r);
                     }
                 }
+            } else if self.multi.len() >= 2 && plain(Key::O) {
+                self.run_multi_op(menu_ui::Op::Circularize);
             }
             self.more_op_keys(ctx);
         }
@@ -2380,7 +2569,7 @@ impl App {
         if r.kind == Kind::Node && self.is_junction(r.id) {
             self.turns_ui(ui, r.id);
         }
-        self.with_plugins(|p, app| p.inspector_ui(app, ui, r, &e));
+        self.with_plugins_timed("p-inspector", |p, app| p.inspector_ui(app, ui, r, &e));
         self.relations_ui(ui, r, &e);
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -2443,9 +2632,7 @@ impl eframe::App for App {
         // wait for a drawable.
         let prev_frame_ms = frame.info().cpu_usage.unwrap_or(0.0) * 1000.0;
         self.frame_steps.clear();
-        let t = Instant::now();
-        self.with_plugins(|p, app| p.frame(app, ctx));
-        self.frame_steps.push(("plugins", ms_since(t)));
+        self.with_plugins_timed("p-frame", |p, app| p.frame(app, ctx));
         self.save_session(ctx, false);
         if ctx.input(|i| i.viewport().close_requested()) {
             self.save_session(ctx, true);
@@ -2611,20 +2798,27 @@ impl eframe::App for App {
             }
         }
 
-        self.with_plugins(|p, app| p.after_load(app, ctx));
+        self.with_plugins_timed("p-after-load", |p, app| p.after_load(app, ctx));
+        let t = Instant::now();
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| self.toolbar(ui));
+        self.frame_steps.push(("toolbar", ms_since(t)));
+        let t = Instant::now();
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| self.status_bar(ui));
+        self.frame_steps.push(("status", ms_since(t)));
         // Panels go before the central map; "Load data in view" uses last frame's view.
         let last_view = self.view;
         self.stack_from_check();
         self.sync_rail();
         let dark = ctx.style().visuals.dark_mode;
+        let t = Instant::now();
         egui::SidePanel::left("rail")
             .exact_width(48.0)
             .resizable(false)
             .frame(egui::Frame::new().fill(if dark { Color32::from_gray(22) } else { Color32::from_gray(228) }).inner_margin(egui::Margin::symmetric(6, 8)))
             .show(ctx, |ui| self.rail(ui));
+        self.frame_steps.push(("rail", ms_since(t)));
         if self.rail_open {
+            let t = Instant::now();
             let default = side_panel_default(ctx.screen_rect().width());
             let mut panel = egui::SidePanel::left("panel").resizable(true).width_range(SIDE_MIN..=f32::INFINITY);
             panel = match self.side_width {
@@ -2658,9 +2852,11 @@ impl eframe::App for App {
             if self.side_width.is_some() || self.side_asked.is_some_and(|a| (width - a).abs() > 1.0) {
                 self.side_width = Some(width);
             }
+            self.frame_steps.push(("side", ms_since(t)));
         }
 
         let mut view = Rect::NOTHING;
+        let central0 = Instant::now();
         egui::CentralPanel::default()
             .frame(egui::Frame::default().fill(if dark { Color32::from_gray(28) } else { Color32::from_gray(225) }))
             .show(ctx, |ui| {
@@ -2677,7 +2873,9 @@ impl eframe::App for App {
                     }
                 }
                 if self.bench.is_none() {
+                    let s0 = Instant::now();
                     self.handle_map_input(ctx, &resp, rect);
+                    self.frame_steps.push(("map-input", ms_since(s0)));
                 }
                 let painter = ui.painter_at(rect);
                 self.draw_plugins(DrawSlot::Imagery, ctx, &painter, rect, resp.hover_pos());
@@ -2687,7 +2885,7 @@ impl eframe::App for App {
                 self.draw_plugins(DrawSlot::OverImagery, ctx, &painter, rect, resp.hover_pos());
                 self.draw_shadows(ctx, &painter, rect, false);
                 let mut plugin_map = false;
-                self.with_plugins(|p, app| plugin_map = plugin_map || p.draw_map(app, ctx, &painter, rect));
+                self.with_plugins_timed("p-map", |p, app| plugin_map = plugin_map || p.draw_map(app, ctx, &painter, rect));
                 if plugin_map {
                     // A plugin drew the map in place of the editor.
                 } else if let Some(origin) = self.origin {
@@ -2761,8 +2959,11 @@ impl eframe::App for App {
                     );
                 }
             });
-        self.with_plugins(|p, app| p.windows(app, ctx));
+        self.frame_steps.push(("central", ms_since(central0)));
+        self.with_plugins_timed("p-windows", |p, app| p.windows(app, ctx));
+        let t = Instant::now();
         self.keep_edits(ctx);
+        self.frame_steps.push(("keep-edits", ms_since(t)));
 
         self.view = view;
 
@@ -2797,9 +2998,12 @@ impl eframe::App for App {
         let cpu = t0.elapsed().as_secs_f32() * 1000.0;
         self.frame_steps.push(("total", cpu));
         // BRISK_PROF=1: print the steps of every slow frame.
-        if cpu > 16.0 && std::env::var_os("BRISK_PROF").is_some() {
+        if cpu > 16.0 && Self::prof_on() {
             let steps: Vec<String> = self.frame_steps.iter().map(|(n, v)| format!("{n} {v:.1}")).collect();
             eprintln!("SLOW {}", steps.join(", "));
+            // Why egui painted this frame: who asked for a repaint.
+            let causes: Vec<String> = ctx.repaint_causes().iter().map(|c| format!("{}:{} {}", c.file, c.line, c.reason)).collect();
+            eprintln!("CAUSE {}", if causes.is_empty() { "(none)".to_string() } else { causes.join(" | ") });
         }
         self.cpu_ms.push_back(cpu);
         if self.cpu_ms.len() > 60 {
@@ -2849,6 +3053,21 @@ fn haversine(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
 }
 
 
+
+#[cfg(test)]
+mod snap_tests {
+    use super::*;
+
+    #[test]
+    fn a_node_wins_over_a_segment_and_alt_turns_snapping_off() {
+        let seg = || Some((10, 0, [1.0, 2.0]));
+        assert!(matches!(choose_snap(Some(5), seg, false), Some(SnapPick::Node(5))));
+        assert!(matches!(choose_snap(None, seg, false), Some(SnapPick::Way(10, 0, _))));
+        assert!(choose_snap(None, || None, false).is_none());
+        assert!(choose_snap(Some(5), seg, true).is_none());
+        assert!(choose_snap(None, seg, true).is_none());
+    }
+}
 
 #[cfg(test)]
 mod retry_tests {

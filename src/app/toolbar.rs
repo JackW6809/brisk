@@ -246,7 +246,7 @@ impl App {
                 };
             }
             ui.separator();
-            self.with_plugins(|p, app| p.toolbar(app, ui));
+            self.with_plugins_timed("p-toolbar", |p, app| p.toolbar(app, ui));
             // Lock Geometry: while on, a drag on the map only
             // pans, so points and lines can't be moved by accident.
             let on = self.geometry_locked;

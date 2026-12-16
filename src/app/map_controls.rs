@@ -94,10 +94,10 @@ impl App {
         }
 
         // Buttons a plugin adds under the others.
-        self.with_plugins(|p, app| p.control_buttons(app, ui, pos2(x, y), size));
+        self.with_plugins_timed("p-buttons", |p, app| p.control_buttons(app, ui, pos2(x, y), size));
 
         self.issue_markers(ui, rect);
-        self.with_plugins(|p, app| p.banner(app, ui, rect));
+        self.with_plugins_timed("p-banner", |p, app| p.banner(app, ui, rect));
         self.search_box(ui, rect);
         self.mode_hint(ui, rect);
         self.scale_bar(ui, rect);

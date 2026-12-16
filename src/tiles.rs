@@ -103,6 +103,24 @@ fn tile_zoom(cam_zoom: f64, max_zoom: u32) -> u32 {
 }
 
 type Key = (usize, u32, u32, u32); // source id, z, x, y
+
+/// How many levels up a coarser tile may stand in for a missing one.
+const FALLBACK_LEVELS: u32 = 4;
+
+/// For a tile that failed with no parent to show: the nearest parent to ask
+/// for, if none is already on its way and one is left that hasn't recently
+/// failed itself.
+fn parent_to_fetch(cache: &HashMap<Key, Slot>, source: usize, z: u32, x: u32, y: u32) -> Option<Key> {
+    for up in 1..=FALLBACK_LEVELS.min(z) {
+        let key = (source, z - up, x >> up, y >> up);
+        match cache.get(&key) {
+            Some(Slot::Loading) | Some(Slot::Ready(..)) => return None,
+            Some(Slot::Failed(at)) if at.elapsed() < RETRY => continue,
+            _ => return Some(key),
+        }
+    }
+    None
+}
 type Job = (Key, String, Vec<(String, String)>, Option<Arc<dyn ImageryAuth>>);
 
 enum Slot {
@@ -365,12 +383,17 @@ impl Tiles {
         // must be in place before its first request goes out; set after
         // the loop, a worker could skip a tile of this very view.
         let source = self.source_id();
-        let wanted: HashSet<Key> = (x0..=x1).flat_map(|x| (y0..=y1).map(move |y| (source, z, x, y))).collect();
+        // Their parents too, a few levels up: one asked for to stand in for
+        // a tile that failed must not be skipped on the next frame.
+        let wanted: HashSet<Key> = (0..=FALLBACK_LEVELS.min(z))
+            .flat_map(|up| (x0 >> up..=x1 >> up).flat_map(move |x| (y0 >> up..=y1 >> up).map(move |y| (source, z - up, x, y))))
+            .collect();
         *self.wanted.lock().unwrap() = wanted;
         let tint = Color32::from_white_alpha((self.opacity * 255.0) as u8);
         for x in x0..=x1 {
             for y in y0..=y1 {
                 let key = (source, z, x, y);
+                let mut failed = false;
                 let b = tile_bounds(z, x, y);
                 let screen = Rect::from_min_max(cam.to_screen([b[0], b[3]], rect), cam.to_screen([b[2], b[1]], rect));
                 match self.cache.get_mut(&key) {
@@ -382,6 +405,7 @@ impl Tiles {
                     Some(Slot::Loading) => {}
                     Some(Slot::Failed(at)) if at.elapsed() < RETRY => {
                         ctx.request_repaint_after(RETRY - at.elapsed());
+                        failed = true;
                     }
                     _ => {
                         let url = tile_url(&src.url, z, x, y);
@@ -390,7 +414,8 @@ impl Tiles {
                     }
                 }
                 // Parent fallback while this tile loads.
-                for up in 1..=4u32 {
+                let mut shown = false;
+                for up in 1..=FALLBACK_LEVELS {
                     if z < up {
                         break;
                     }
@@ -401,7 +426,19 @@ impl Tiles {
                         let (fx, fy) = ((x - (px << up)) as f32, (y - (py << up)) as f32);
                         let uv = Rect::from_min_max(pos2(fx / k, fy / k), pos2((fx + 1.0) / k, (fy + 1.0) / k));
                         painter.image(tex.id(), screen, uv, tint);
+                        shown = true;
                         break;
+                    }
+                }
+                // A tile that failed with nothing to stand in for it (the
+                // source has no tiles this deep here, say, and nothing
+                // coarser was fetched yet, as after a restart): ask for the
+                // nearest parent that hasn't failed too, so it can.
+                if failed && !shown {
+                    if let Some(parent) = parent_to_fetch(&self.cache, source, z, x, y) {
+                        let (_, pz, px, py) = parent;
+                        self.cache.insert(parent, Slot::Loading);
+                        let _ = self.req_tx.send((parent, tile_url(&src.url, pz, px, py), src.headers.clone(), src.auth.clone()));
                     }
                 }
             }
@@ -420,7 +457,8 @@ impl Tiles {
 
 #[cfg(test)]
 mod tests {
-    use super::{sources_with_custom, tile_url, tile_zoom, Source, Tiles};
+    use super::{parent_to_fetch, sources_with_custom, tile_url, tile_zoom, Key, Slot, Source, Tiles, RETRY};
+    use std::collections::HashMap;
     use crate::custom_imagery::check;
 
     /// A tile layer whose own sources are saved in a folder of its own.
@@ -490,6 +528,24 @@ mod tests {
         assert!(t.add_custom(src("A", "https://a/{z}/{x}/{y}")).is_err());
         assert_eq!((t.sources.len(), t.custom.clone()), (4, 3..3));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_tile_asks_for_nearest_parent() {
+        let mut cache: HashMap<Key, Slot> = HashMap::new();
+        // Nothing cached (a fresh start): the direct parent.
+        assert_eq!(parent_to_fetch(&cache, 0, 21, 100, 201), Some((0, 20, 50, 100)));
+        // The parent failed just now too: the next one up.
+        cache.insert((0, 20, 50, 100), Slot::Failed(std::time::Instant::now()));
+        assert_eq!(parent_to_fetch(&cache, 0, 21, 100, 201), Some((0, 19, 25, 50)));
+        // That one is on its way: nothing more to ask for.
+        cache.insert((0, 19, 25, 50), Slot::Loading);
+        assert_eq!(parent_to_fetch(&cache, 0, 21, 100, 201), None);
+        // A failure long ago may be tried again.
+        cache.insert((0, 20, 50, 100), Slot::Failed(std::time::Instant::now() - RETRY * 2));
+        assert_eq!(parent_to_fetch(&cache, 0, 21, 100, 201), Some((0, 20, 50, 100)));
+        // Never past zoom 0.
+        assert_eq!(parent_to_fetch(&HashMap::new(), 0, 0, 0, 0), None);
     }
 
     #[test]

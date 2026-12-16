@@ -52,6 +52,12 @@ pub struct SavedSession {
     /// plugin keeps its own). Older sessions don't have them.
     #[serde(default)]
     pub recent_presets_osm: Vec<String>,
+    /// Saved changeset comments; `None` until the user changes the list.
+    #[serde(default)]
+    pub saved_comments: Option<Vec<String>>,
+    /// Keep the comment and sources after an upload; `None` is off.
+    #[serde(default)]
+    pub keep_upload_settings: Option<bool>,
     /// What the plugins keep (`Plugin::save_session`), each under its own
     /// top-level key, and any key this build doesn't know.
     #[serde(flatten)]
@@ -141,6 +147,8 @@ impl App {
                 .collect();
         }
         self.recent_presets.set(crate::recent_presets::OSM_NAME, &s.recent_presets_osm);
+        self.saved_comments = s.saved_comments.as_deref().map(crate::saved_comments::clean);
+        self.keep_upload_settings = s.keep_upload_settings.unwrap_or(false);
         if let Some(h) = &s.hidden_osm {
             self.features.set_hidden(crate::features::OSM_NAME, crate::features::OSM, h);
         }
@@ -207,6 +215,8 @@ impl App {
             osmose_layer: Some(self.qa.osmose_on),
             street_photos: Some(self.photos.show),
             recent_presets_osm: self.recent_presets.list(crate::recent_presets::OSM_NAME).to_vec(),
+            saved_comments: self.saved_comments.clone(),
+            keep_upload_settings: Some(self.keep_upload_settings),
             plugin_values,
         }
     }
@@ -245,6 +255,28 @@ mod tests {
         assert_eq!(back, s);
         let old: SavedSession = serde_json::from_str(r#"{"view":[-2.4,52.6,17.0]}"#).unwrap();
         assert!(old.recent_presets_osm.is_empty() && old.plugin_values.is_empty());
+    }
+
+    #[test]
+    fn saved_comments_round_trip_and_old_files_load() {
+        for v in [None, Some(vec![]), Some(vec!["a".to_string()])] {
+            let s = SavedSession { saved_comments: v, ..Default::default() };
+            let back: SavedSession = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+            assert_eq!(back, s);
+        }
+        let old: SavedSession = serde_json::from_str(r#"{"view":[-2.4,52.6,17.0]}"#).unwrap();
+        assert_eq!(old.saved_comments, None);
+    }
+
+    #[test]
+    fn keep_upload_settings_round_trip_and_old_files_load() {
+        for v in [None, Some(false), Some(true)] {
+            let s = SavedSession { keep_upload_settings: v, ..Default::default() };
+            let back: SavedSession = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+            assert_eq!(back, s);
+        }
+        let old: SavedSession = serde_json::from_str(r#"{"view":[-2.4,52.6,17.0]}"#).unwrap();
+        assert_eq!(old.keep_upload_settings, None);
     }
 
     #[test]

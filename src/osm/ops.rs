@@ -325,6 +325,9 @@ pub fn join_sequences(ways: &[(Id, Vec<Id>)]) -> Vec<JoinSequence> {
     out
 }
 
+/// Entity changes as `Store::commit` takes them.
+type Changes = Vec<(ERef, Option<Entity>)>;
+
 /// iD's utilCompareIDs: an existing feature is older than a new one; of
 /// two existing ones the lower id, of two new ones the one nearer zero.
 fn older(a: Id, b: Id) -> bool {
@@ -843,6 +846,95 @@ impl Store {
         Ok(())
     }
 
+    // ----------------------------------------------------- node into node
+
+    /// Works out connecting `nodes` into one (iD's actionConnect): the
+    /// surviving node and every change. The survivor is the oldest node
+    /// with interesting tags that is already on the server, else the oldest
+    /// of all (a node in a restriction relation always stays, and two such
+    /// nodes are refused); it ends at the place of the last node listed.
+    fn connect_plan(&self, nodes: &[Id]) -> Result<(Id, Changes), String> {
+        let cant = || "These features can't be connected.".to_string();
+        let mut ids: Vec<Id> = Vec::new();
+        for &n in nodes {
+            if !ids.contains(&n) {
+                ids.push(n);
+            }
+        }
+        if ids.len() < 2 || ids.iter().any(|n| !self.cur.nodes.contains_key(n)) {
+            return Err(cant());
+        }
+        // A node in a turn restriction or lane connectivity has to stay, so
+        // it is the survivor; two of them can't be told apart, so those are
+        // refused.
+        let restricted: Vec<Id> = ids
+            .iter()
+            .copied()
+            .filter(|n| self.parent_relations(ERef::node(*n)).into_iter().filter_map(|r| self.cur.relations.get(&r)).any(is_restriction))
+            .collect();
+        if restricted.len() > 1 {
+            return Err("These features can't be connected because they would alter the relation.".into());
+        }
+        let interesting: Vec<Id> = ids.iter().copied().filter(|n| *n > 0 && has_interesting_tags(&self.cur.nodes[n].tags)).collect();
+        let survivor = match restricted.first() {
+            Some(&r) => r,
+            None => oldest(if interesting.is_empty() { &ids } else { &interesting }).unwrap(),
+        };
+        let last = &self.cur.nodes[nodes.last().unwrap()];
+        let (lon, lat) = (last.lon, last.lat);
+        let gone: Vec<Id> = ids.iter().copied().filter(|n| *n != survivor).collect();
+        let mut node = self.cur.nodes[&survivor].clone();
+        (node.lon, node.lat) = (lon, lat);
+        for g in &gone {
+            node.tags = merge_tags(&node.tags, &self.cur.nodes[g].tags);
+        }
+        let mut way_ids: Vec<Id> = gone.iter().flat_map(|g| self.parent_ways(*g).to_vec()).collect();
+        way_ids.sort_unstable();
+        way_ids.dedup();
+        let mut changes: Vec<(ERef, Option<Entity>)> = vec![(ERef::node(survivor), Some(Entity::Node(node)))];
+        for wid in way_ids {
+            let mut w = self.cur.ways[&wid].clone();
+            let closed = w.is_closed();
+            for n in w.nodes.iter_mut().filter(|n| gone.contains(n)) {
+                *n = survivor;
+            }
+            w.nodes.dedup();
+            let distinct: HashSet<_> = w.nodes.iter().collect();
+            if distinct.len() < 2 || (closed && distinct.len() < 3) {
+                return Err("These features can't be connected because they would collapse a line or area.".into());
+            }
+            changes.push((ERef::way(wid), Some(Entity::Way(w))));
+        }
+        let mut rels: HashMap<Id, Relation> = HashMap::new();
+        for g in &gone {
+            for rid in self.parent_relations(ERef::node(*g)) {
+                let rel = rels.get(&rid).cloned().unwrap_or_else(|| self.cur.relations[&rid].clone());
+                rels.insert(rid, replace_member(&rel, ERef::node(*g), ERef::node(survivor)));
+            }
+        }
+        let mut rels: Vec<Relation> = rels.into_values().collect();
+        rels.sort_by_key(|r| r.id);
+        changes.extend(rels.into_iter().map(|r| (ERef::relation(r.id), Some(Entity::Relation(r)))));
+        changes.extend(gone.iter().map(|g| (ERef::node(*g), None)));
+        Ok((survivor, changes))
+    }
+
+    /// Why these nodes can't be connected, if they can't (iD's wording).
+    pub fn connect_blocked(&self, nodes: &[Id]) -> Option<String> {
+        self.connect_plan(nodes).err()
+    }
+
+    /// Connects nodes into one (iD's actionConnect): the survivor (see
+    /// `connect_plan`) takes the others' tags, ways and relation
+    /// memberships and sits where the last node listed was, so dropping a
+    /// dragged node on another is `connect(&[dragged, target])`. One undo
+    /// step. Returns the node that stays.
+    pub fn connect(&mut self, nodes: &[Id]) -> Result<Id, String> {
+        let (survivor, changes) = self.connect_plan(nodes)?;
+        self.commit("Connect", changes);
+        Ok(survivor)
+    }
+
     // ----------------------------------------------------------- extract
 
     /// Pulls a tagged vertex out of its ways (iD's Extract): the node, with
@@ -1348,6 +1440,130 @@ mod tests {
         s.undo();
         assert_eq!((s.cur.ways.clone(), s.cur.nodes.clone()), before);
         assert!(!s.has_changes());
+    }
+
+    #[test]
+    fn connect_makes_two_ways_share_one_node_at_the_last_place() {
+        let road = &[("highway", "residential")][..];
+        let mut s = store(
+            &[(1, 0.0, 0.0), (2, 10.0, 0.0), (3, 20.0, 5.0), (4, 30.0, 5.0)],
+            &[(10, &[1, 2], road), (11, &[3, 4], road)],
+        );
+        let (p2, p3) = (at(&s, 2), at(&s, 3));
+        assert_eq!(s.connect_blocked(&[2, 3]), None);
+        let kept = s.connect(&[2, 3]).unwrap();
+        assert_eq!(kept, 2, "the older existing node stays");
+        assert_eq!(s.cur.ways[&10].nodes, vec![1, 2]);
+        assert_eq!(s.cur.ways[&11].nodes, vec![2, 4]);
+        assert!(!s.cur.nodes.contains_key(&3));
+        let p = at(&s, 2);
+        assert!((p[0] - p3[0]).abs() < 1e-6 && (p[1] - p3[1]).abs() < 1e-6);
+        assert!((p[0] - p2[0]).abs() > 1.0);
+        assert_eq!(s.undo.len(), 1);
+        assert_eq!(s.undo[0].label, "Connect");
+    }
+
+    #[test]
+    fn connect_prefers_an_existing_node_and_merges_tags() {
+        let road = &[("highway", "residential")][..];
+        let mut s = store(&[(1, 0.0, 0.0), (2, 10.0, 0.0), (3, 20.0, 0.0), (4, 30.0, 0.0)], &[(10, &[1, 2], road), (11, &[3, 4], road)]);
+        // A new node dropped on an existing one: the existing id stays.
+        let new = s.new_id();
+        let n = Node { id: new, version: 0, lon: s.cur.nodes[&2].lon, lat: s.cur.nodes[&2].lat + 0.0001, tags: tags(&[("crossing", "zebra")]) };
+        s.commit("new", vec![(ERef::node(new), Some(Entity::Node(n)))]);
+        s.commit("tag", vec![(ERef::node(3), Some(Entity::Node(Node { tags: tags(&[("crossing", "marked")]), ..s.cur.nodes[&3].clone() })))]);
+        let kept = s.connect(&[new, 3]).unwrap();
+        assert_eq!(kept, 3);
+        assert_eq!(s.cur.nodes[&3].tags["crossing"], "marked;zebra");
+        // Two existing nodes: the lower id stays, whatever the order.
+        let kept = s.connect(&[4, 1]).unwrap();
+        assert_eq!(kept, 1);
+    }
+
+    #[test]
+    fn connect_refuses_a_collapsed_way_and_a_restriction() {
+        let road = &[("highway", "residential")][..];
+        let mut s = store(
+            &[(1, 0.0, 0.0), (2, 10.0, 0.0), (3, 20.0, 0.0), (4, 10.0, 10.0)],
+            &[(10, &[1, 2], road), (11, &[2, 3], road), (12, &[2, 4], road)],
+        );
+        assert!(s.connect_blocked(&[1, 2]).unwrap().contains("collapse"));
+        assert!(s.connect(&[1, 2]).is_err());
+        assert!(s.connect_blocked(&[1]).is_some());
+        assert!(s.connect_blocked(&[1, 99]).is_some());
+        let rel = Relation {
+            id: 50,
+            version: 1,
+            members: vec![
+                Member { kind: Kind::Way, id: 10, role: "from".into() },
+                Member { kind: Kind::Node, id: 2, role: "via".into() },
+                Member { kind: Kind::Way, id: 12, role: "to".into() },
+            ],
+            tags: tags(&[("type", "restriction"), ("restriction", "no_left_turn")]),
+        };
+        s.commit("rel", vec![(ERef::relation(50), Some(Entity::Relation(rel)))]);
+        // A restricted node survives even when it is the newer one.
+        let v = |id| Node { id, version: 1, lon: 0.001, lat: 0.001 * id as f64, tags: Tags::new() };
+        s.commit(
+            "more",
+            vec![
+                (ERef::node(7), Some(Entity::Node(v(7)))),
+                (ERef::node(8), Some(Entity::Node(v(8)))),
+                (ERef::way(14), Some(Entity::Way(Way { id: 14, version: 1, nodes: vec![7, 8], tags: tags(&[("highway", "residential")]) }))),
+                (
+                    ERef::relation(51),
+                    Some(Entity::Relation(Relation {
+                        id: 51,
+                        version: 1,
+                        members: vec![Member { kind: Kind::Node, id: 7, role: "via".into() }],
+                        tags: tags(&[("type", "restriction")]),
+                    })),
+                ),
+            ],
+        );
+        assert_eq!(s.connect_blocked(&[7, 3]), None);
+        assert_eq!(s.connect_blocked(&[3, 7]), None);
+        assert_eq!(s.connect(&[7, 3]).unwrap(), 7);
+        assert_eq!(s.cur.ways[&11].nodes, vec![2, 7]);
+        // Two restricted nodes are refused.
+        assert!(s.connect_blocked(&[2, 7]).unwrap().contains("relation"));
+        assert!(s.connect_blocked(&[4, 8]).is_none());
+    }
+
+    #[test]
+    fn connect_moves_relation_membership_and_undoes_in_one_step() {
+        let road = &[("highway", "residential")][..];
+        let mut s = store(&[(1, 0.0, 0.0), (2, 10.0, 0.0), (3, 20.0, 0.0), (4, 30.0, 0.0)], &[(10, &[1, 2], road), (11, &[3, 4], road)]);
+        let rel = Relation {
+            id: 50,
+            version: 1,
+            members: vec![Member { kind: Kind::Node, id: 3, role: "stop".into() }],
+            tags: tags(&[("type", "route"), ("route", "bus")]),
+        };
+        s.commit("rel", vec![(ERef::relation(50), Some(Entity::Relation(rel)))]);
+        let before = (s.cur.ways.clone(), s.cur.nodes.clone(), s.cur.relations.clone());
+        let steps = s.undo.len();
+        assert_eq!(s.connect(&[3, 2]).unwrap(), 2);
+        assert_eq!(s.cur.relations[&50].members.len(), 1);
+        assert_eq!(s.cur.relations[&50].members[0].id, 2);
+        assert_eq!(s.undo.len(), steps + 1);
+        s.undo();
+        assert_eq!((s.cur.ways.clone(), s.cur.nodes.clone(), s.cur.relations.clone()), before);
+    }
+
+    #[test]
+    fn add_node_to_way_uses_the_existing_node() {
+        let road = &[("highway", "residential")][..];
+        let mut s = store(&[(1, 0.0, 0.0), (2, 20.0, 0.0), (3, 10.0, 5.0), (4, 10.0, 15.0)], &[(10, &[1, 2], road), (11, &[3, 4], road)]);
+        let (lon, lat) = unproject([10.0, 0.0]);
+        assert!(!s.add_node_to_way(10, 5, 3, lon, lat), "stale index");
+        assert!(!s.add_node_to_way(10, 0, 1, lon, lat), "already in the way");
+        assert!(s.add_node_to_way(10, 0, 3, lon, lat));
+        assert_eq!(s.cur.ways[&10].nodes, vec![1, 3, 2]);
+        assert_eq!(s.cur.ways[&11].nodes, vec![3, 4]);
+        assert_eq!(s.undo.len(), 1);
+        s.undo();
+        assert_eq!(s.cur.ways[&10].nodes, vec![1, 2]);
     }
 
     #[test]
