@@ -26,7 +26,8 @@ impl App {
         // Keep every label off the pins and vertex icons (iD puts their boxes
         // in its collision tree before placing any label).
         if self.cam.zoom >= 16.0 {
-            for (id, _) in &self.pois {
+            for i in self.pois_in_view(rect, 0.0) {
+                let id = &self.pois[i].0;
                 if let Some(n) = self.store.cur.nodes.get(id) {
                     let p = self.cam.to_screen(project(n.lon, n.lat), rect);
                     if rect.contains(p) && self.point_as_vertex(*id) {
@@ -37,8 +38,8 @@ impl App {
                 }
             }
             if self.cam.zoom >= 17.0 {
-                for (id, _) in &self.icon_vertices {
-                    if let Some(n) = self.store.cur.nodes.get(id) {
+                for i in self.icon_vertices_in_view(rect, 8.0) {
+                    if let Some(n) = self.store.cur.nodes.get(&self.icon_vertices[i].0) {
                         let p = self.cam.to_screen(project(n.lon, n.lat), rect);
                         placed.push(Rect::from_center_size(p, egui::vec2(16.0, 16.0)));
                     }
@@ -328,7 +329,8 @@ impl App {
         // Areas, then points (iD's label order): areas get the name in the
         // middle when the area is big enough on screen.
         let s2 = self.cam.scale() * self.cam.scale();
-        for (id, c, area) in &self.area_labels {
+        for i in self.area_labels_in_view(rect, 0.0) {
+            let (id, c, area) = &self.area_labels[i];
             let Some(w) = self.store.cur.ways.get(id) else { continue };
             let p = self.cam.to_screen(*c, rect);
             if !rect.contains(p) || area * s2 < 4000.0 {
@@ -342,9 +344,10 @@ impl App {
             // Only points on screen get a name, so only they are ranked (the
             // sort is stable, so their order is as if all were sorted).
             let mut order: Vec<(f32, Id)> = self
-                .pois
-                .iter()
-                .filter_map(|(id, _)| {
+                .pois_in_view(rect, 0.0)
+                .into_iter()
+                .filter_map(|i| {
+                    let id = &self.pois[i].0;
                     let n = self.store.cur.nodes.get(id)?;
                     rect.contains(self.cam.to_screen(project(n.lon, n.lat), rect)).then(|| (poi_rank(&n.tags), *id))
                 })

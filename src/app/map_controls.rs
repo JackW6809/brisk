@@ -376,6 +376,17 @@ impl App {
         }
     }
 
+    /// The "zoom in" message and where it goes, if the map is zoomed out too
+    /// far to load data.
+    pub(super) fn zoom_message(&self, painter: &egui::Painter, rect: Rect) -> Option<(Rect, Arc<egui::Galley>)> {
+        if !(self.cam.zoom < LOAD_ZOOM as f64 && self.auto_load) {
+            return None;
+        }
+        let galley = painter.layout_no_wrap("Zoom in to 16 or more to load map data".to_string(), FontId::proportional(15.0), Color32::WHITE);
+        let r = top_message_rect(self.below_banner(rect), galley.size(), 20.0, None);
+        Some((r, galley))
+    }
+
     fn mode_hint(&self, ui: &mut egui::Ui, rect: Rect) {
         let text = match self.mode {
             Mode::Browse => return,
@@ -395,8 +406,9 @@ impl App {
         };
         let font = FontId::proportional(14.0);
         let galley = ui.painter().layout_no_wrap(text, font, Color32::WHITE);
-        let pos = rect.center_top() + vec2(0.0, 52.0);
-        let r = Rect::from_center_size(pos, galley.size() + vec2(24.0, 12.0));
+        let size = galley.size() + vec2(24.0, 12.0);
+        let taken = self.zoom_message(ui.painter(), rect).map(|(r, _)| r);
+        let r = top_message_rect(self.below_banner(rect), size, 52.0 - size.y / 2.0, taken);
         ui.painter().rect_filled(r, 14.0, Color32::from_black_alpha(190));
         ui.painter().galley(r.center() - galley.size() / 2.0, galley, Color32::WHITE);
     }
@@ -498,6 +510,35 @@ fn control_column(rect: Rect) -> (f32, f32, f32) {
 fn search_rect(rect: Rect) -> Rect {
     let w = 280.0_f32.min(rect.width() - 80.0);
     Rect::from_min_size(rect.left_top() + vec2(10.0, 10.0), vec2(w, 28.0))
+}
+
+/// Where a message of `size` goes at the top of the map `area` (the map
+/// below any banners), `top` points down from its top edge, without covering
+/// the search box or `taken` (a message already placed there). It is centred
+/// on the map when it fits there; otherwise it is centred in the space right
+/// of the search box, or, if that is too narrow, put below the search box.
+/// If that lands on `taken`, it moves below `taken` and is placed again.
+pub(super) fn top_message_rect(area: Rect, size: egui::Vec2, top: f32, taken: Option<Rect>) -> Rect {
+    let gap = 8.0;
+    let search = search_rect(area);
+    let place = |y: f32| {
+        let centred = Rect::from_min_size(egui::pos2(area.center().x - size.x / 2.0, y), size);
+        if !centred.intersects(search.expand(gap)) {
+            return centred;
+        }
+        let (left, right) = (search.right() + gap, area.right() - gap);
+        if right - left >= size.x {
+            let x = ((left + right) / 2.0 - size.x / 2.0).clamp(left, right - size.x);
+            return Rect::from_min_size(egui::pos2(x, y), size);
+        }
+        let x = (area.center().x - size.x / 2.0).max(area.left());
+        Rect::from_min_size(egui::pos2(x, y.max(search.bottom() + gap)), size)
+    };
+    let r = place(area.top() + top);
+    match taken {
+        Some(t) if r.intersects(t.expand(gap)) => place(t.bottom() + gap),
+        _ => r,
+    }
 }
 
 /// Mercator metres per screen point at zoom 0, times 256 (used to fit a box).
@@ -614,5 +655,52 @@ mod search_tests {
         assert_eq!(search_match(&house, "13 high"), None);
         let pub_ = tags(&[("name", "The Crown"), ("alt_name", "Crown Inn")]);
         assert_eq!(search_match(&pub_, "inn").as_deref(), Some("The Crown (Crown Inn)"));
+    }
+}
+
+#[cfg(test)]
+mod top_message_tests {
+    use super::*;
+
+    #[test]
+    fn top_message_never_covers_the_search_box() {
+        for banner in [0.0_f32, 30.0] {
+            for width in [300.0_f32, 500.0, 800.0, 1600.0] {
+                let rect = Rect::from_min_size(egui::pos2(300.0, 0.0), vec2(width, 700.0));
+                let area = Rect::from_min_max(rect.left_top() + vec2(0.0, banner), rect.right_bottom());
+                for (size, top) in [(vec2(290.0, 20.0), 20.0), (vec2(420.0, 26.0), 39.0)] {
+                    let r = top_message_rect(area, size, top, None);
+                    assert!(!r.intersects(search_rect(area)), "width {width} banner {banner} size {size:?}");
+                    if width >= size.x + 16.0 {
+                        assert!(r.left() >= area.left() && r.right() <= area.right(), "width {width} size {size:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hint_and_zoom_message_do_not_overlap() {
+        for banner in [0.0_f32, 30.0] {
+            for width in [300.0_f32, 500.0, 800.0, 1600.0] {
+                let rect = Rect::from_min_size(egui::pos2(300.0, 0.0), vec2(width, 700.0));
+                let area = Rect::from_min_max(rect.left_top() + vec2(0.0, banner), rect.right_bottom());
+                let zoom = top_message_rect(area, vec2(290.0, 19.0), 20.0, None);
+                for w in [420.0, 250.0] {
+                    let hint = top_message_rect(area, vec2(w, 26.0), 39.0, Some(zoom));
+                    assert!(!hint.intersects(zoom), "width {width} banner {banner} hint {w}");
+                    assert!(!hint.intersects(search_rect(area)), "width {width} banner {banner} hint {w}");
+                }
+                assert!(!zoom.intersects(search_rect(area)));
+            }
+        }
+    }
+
+    #[test]
+    fn top_message_is_centred_on_a_wide_map() {
+        let area = Rect::from_min_size(egui::pos2(300.0, 30.0), vec2(1600.0, 700.0));
+        let r = top_message_rect(area, vec2(290.0, 20.0), 20.0, None);
+        assert_eq!(r.center().x, area.center().x);
+        assert_eq!(r.top(), area.top() + 20.0);
     }
 }

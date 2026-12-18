@@ -130,6 +130,16 @@ impl App {
         }
         let disabled = big.then(|| "These can't be deleted because not enough of them are currently visible.".to_string());
         out.push(Item { op: Op::Delete, disabled, tip: "Delete these permanently." });
+        if let Some(why) = refs.iter().find_map(|r| self.delete_read_only_why(*r)) {
+            for it in out.iter_mut().filter(|i| i.op == Op::Delete) {
+                it.disabled.get_or_insert_with(|| why.to_string());
+            }
+        }
+        if let Some(why) = refs.iter().find_map(|r| self.read_only_why(*r)) {
+            for it in &mut out {
+                it.disabled = Some(why.to_string());
+            }
+        }
         out
     }
 
@@ -197,6 +207,10 @@ impl App {
     /// C: merges the selection.
     fn merge_selection(&mut self) {
         let refs = self.selection();
+        if let Some(why) = refs.iter().find_map(|r| self.read_only_why(*r)) {
+            self.status = why.into();
+            return;
+        }
         let plan = match self.merge_plan(&refs) {
             Ok(p) => p,
             Err(why) => {
@@ -240,6 +254,10 @@ impl App {
 
     /// E: pulls the selected vertex's tags out into a point beside it.
     pub(super) fn extract_op(&mut self, r: ERef) {
+        if let Some(why) = self.read_only_why(r) {
+            self.status = why.into();
+            return;
+        }
         match self.store.extract_vertex(r.id, EXTRACT_OFFSET_M) {
             Ok(id) => {
                 self.selected = Some(ERef::node(id));

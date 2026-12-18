@@ -179,7 +179,7 @@ impl App {
             }
         }
         if vertex {
-            let disabled = if self.store.split_candidates(r.id, None).is_empty() {
+            let disabled = if self.split_ways(r.id).is_empty() {
                 Some("Lines can't be split at their beginning or end.".into())
             } else {
                 None
@@ -229,6 +229,18 @@ impl App {
             None
         };
         out.push(Item { op: Op::Delete, disabled, tip: "Delete this permanently." });
+        // The end point of a read-only way stays.
+        if let Some(why) = self.delete_read_only_why(r) {
+            for it in out.iter_mut().filter(|i| i.op == Op::Delete) {
+                it.disabled = Some(why.to_string());
+            }
+        }
+        // A read-only feature can only be looked at.
+        if let Some(why) = self.read_only_why(r) {
+            for it in out.iter_mut().filter(|i| i.op != Op::SelectSame) {
+                it.disabled = Some(why.to_string());
+            }
+        }
         out
     }
 
@@ -249,6 +261,11 @@ impl App {
             }
         } else {
             self.status = format!("Can't do \u{201c}{}\u{201d} on what's selected.", op.title());
+            return;
+        }
+        // Whatever the menu said, a read-only feature is never changed.
+        if let Some(why) = self.read_only_why(r) {
+            self.status = why.into();
             return;
         }
         match op {

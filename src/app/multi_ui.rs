@@ -195,7 +195,7 @@ impl App {
             return;
         }
 
-        let editable = self.can_edit();
+        let editable = self.can_edit() && !refs.iter().any(|r| self.read_only_why(*r).is_some());
         self.multi_fields_ui(ui, &refs, &tags, editable);
         // Esc leaves a box without applying what was typed.
         let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
@@ -362,6 +362,10 @@ impl App {
     /// Deletes every selected feature (each through the same checks as
     /// Delete on one), as one undo step.
     pub(super) fn delete_multi(&mut self) {
+        if let Some(why) = self.multi.iter().find_map(|r| self.delete_read_only_why(*r)) {
+            self.status = why.into();
+            return;
+        }
         if self.ask_delete(&self.multi.clone(), true) {
             return;
         }

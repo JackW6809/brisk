@@ -204,6 +204,9 @@ impl App {
 
     /// Why the selection can't be moved.
     pub(super) fn move_blocked(&self, r: ERef) -> Option<&'static str> {
+        if let Some(why) = self.read_only_why(r) {
+            return Some(why);
+        }
         if r.kind == Kind::Relation {
             return Some("Relations can't be moved");
         }
@@ -305,6 +308,10 @@ impl App {
             self.status = "Select a road to copy it".into();
             return;
         };
+        if let Some(why) = self.read_only_why(ERef::way(wid)) {
+            self.status = format!("{why}: it can't be copied");
+            return;
+        }
         let Some(w) = self.store.cur.ways.get(&wid) else { return };
         if w.nodes.iter().any(|n| !self.store.cur.nodes.contains_key(n)) {
             self.status = "This road runs outside the loaded map: move the map so all of it loads, then copy it".into();
@@ -331,6 +338,13 @@ impl App {
             }
             return;
         };
+        // Whatever was copied, never paste a read-only feature.
+        if let Some(d) = self.dataset() {
+            if copied.iter().any(|(_, tags)| d.read_only(tags)) {
+                self.status = "This feature is read-only: it can't be pasted".into();
+                return;
+            }
+        }
         // Centre of what was copied, moved to the mouse.
         let all: Vec<[f64; 2]> = copied.iter().flat_map(|(p, _)| p.iter().map(|(_, lo, la)| project(*lo, *la))).collect();
         if all.is_empty() {

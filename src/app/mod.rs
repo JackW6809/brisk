@@ -28,6 +28,7 @@ mod qa_ui;
 mod relations_ui;
 mod review_ui;
 mod photos_ui;
+mod point_grid;
 mod right_angle;
 mod saved_edits;
 mod select_similar;
@@ -415,6 +416,11 @@ pub struct App {
     /// revision it was worked out at: lets the road signs look only at the
     /// ways in view instead of every loaded way each frame.
     pub(crate) way_boxes: std::cell::RefCell<(Option<u64>, Vec<(Id, [f64; 4])>)>,
+    /// Grids over the pins, icon vertices and named areas (see `point_grid`),
+    /// rebuilt when the store revision or `points_gen` changes.
+    pub(crate) point_grids: std::cell::RefCell<point_grid::PointGrids>,
+    /// Bumped whenever `set_points` replaces the point lists.
+    pub(crate) points_gen: u64,
     /// This frame's time in each `labels::LABEL_STEPS` sub-step, for profiling.
     pub(crate) label_times: std::cell::Cell<[f32; labels::LABEL_STEPS.len()]>,
     /// The boxes this frame's labels took (and the pins and controls they
@@ -732,6 +738,8 @@ impl App {
             label_cache: Default::default(),
             label_build_ms: Default::default(),
             way_boxes: Default::default(),
+            point_grids: Default::default(),
+            points_gen: 0,
             label_times: Default::default(),
             label_space: Default::default(),
             build_job: None,
@@ -1292,7 +1300,7 @@ impl App {
     /// [`Self::shape_open`]).
     /// Hidden features (Map features toggles) can never be grabbed.
     fn draggable(&self, id: Id) -> bool {
-        if !self.node_shown(id) {
+        if !self.node_shown(id) || self.read_only_why(ERef::node(id)).is_some() {
             return false;
         }
         if self.only_reference(id) {
@@ -1336,6 +1344,20 @@ impl App {
         self.way_shown(id) && !self.reference_way(id)
     }
 
+    /// A way that can be picked and that a new or dragged node may join:
+    /// not a read-only way, whose shape is never changed. (Selecting uses
+    /// [`Self::way_editable`], so a read-only way can still be picked.)
+    pub(super) fn way_snappable(&self, id: Id) -> bool {
+        self.way_editable(id) && self.read_only_why(ERef::way(id)).is_none()
+    }
+
+    /// Why the point or feature `r` can't be deleted, if the dataset says
+    /// so: it is read-only, or the end point of a read-only way.
+    pub(super) fn delete_read_only_why(&self, r: ERef) -> Option<&'static str> {
+        let d = self.features.dataset()?;
+        crate::dataset::read_only_why(d.as_ref(), &self.store, r).or_else(|| crate::dataset::read_only_end_why(d.as_ref(), &self.store, r))
+    }
+
     /// The POI pin under the pointer: pins stand above their point, so the
     /// whole pin (17 x 24 points) counts, not just its tip. The pin whose
     /// head is nearest wins.
@@ -1344,9 +1366,11 @@ impl App {
             return None;
         }
         let s = self.cam.scale();
-        self.pois
-            .iter()
-            .filter_map(|(id, _)| {
+        // A pin reaches 25 points above its node, so 30 covers it.
+        self.pois_near(w, 30.0)
+            .into_iter()
+            .filter_map(|i| {
+                let id = &self.pois[i].0;
                 let n = self.store.cur.nodes.get(id)?;
                 if self.is_dot_point(&n.tags) || !self.node_shown(*id) || self.stack_hides(*id) {
                     return None;
@@ -1410,7 +1434,12 @@ impl App {
         if let Some(n) = self.index.nearest_node(w, tol, |id| self.grabbable(id) && self.node_editable(id) && !self.stack_hides(id)) {
             return Some(Hit::Node(n));
         }
-        self.index.nearest_segment(&self.store, w, tol, |id| self.way_editable(id))
+        let dataset = self.features.dataset();
+        let priority = |id: Id| match (dataset, self.store.cur.ways.get(&id)) {
+            (Some(d), Some(w)) => d.pick_priority(&w.tags),
+            _ => 0,
+        };
+        self.index.nearest_segment_ranked(&self.store, w, tol, |id| self.way_editable(id), priority)
     }
 
     fn node_world(&self, id: Id) -> Option<[f64; 2]> {
@@ -1420,6 +1449,9 @@ impl App {
     /// Midpoint handle of the selected way under the pointer: (way, segment index, midpoint).
     fn midpoint_hit(&self, p: Pos2, rect: Rect) -> Option<(Id, usize, [f64; 2])> {
         let wid = self.selected_way()?;
+        if self.read_only_why(ERef::way(wid)).is_some() {
+            return None;
+        }
         let w = self.store.cur.ways.get(&wid)?;
         for (i, pair) in w.nodes.windows(2).enumerate() {
             let (a, b) = (self.node_world(pair[0])?, self.node_world(pair[1])?);
@@ -1617,7 +1649,7 @@ impl App {
         }
 
         if resp.double_clicked() && editing_allowed && self.mode == Mode::Browse {
-            if let (Some(w), Some(wid)) = (self.pointer_world, self.selected_way()) {
+            if let (Some(w), Some(wid)) = (self.pointer_world, self.selected_way().filter(|w| self.read_only_why(ERef::way(*w)).is_none())) {
                 if let Some(Hit::Segment(hw, i, q)) = self.index.nearest_segment(&self.store, w, self.tol(), |x| x == wid) {
                     let (lon, lat) = unproject(q);
                     if let Some(id) = self.store.insert_node(hw, i as usize, lon, lat) {
@@ -1766,7 +1798,7 @@ impl App {
                 }) {
                     id
                 } else if let Some(Hit::Segment(hw, i, q)) =
-                    self.index.nearest_segment(&self.store, w, tol, |x| Some(x) != way && self.way_editable(x))
+                    self.index.nearest_segment(&self.store, w, tol, |x| Some(x) != way && self.way_snappable(x))
                 {
                     let (lon, lat) = unproject(q);
                     match self.store.insert_node(hw, i as usize, lon, lat) {
@@ -1890,6 +1922,12 @@ impl App {
         !self.uploading && self.original.is_none() && self.moving.is_none()
     }
 
+    /// Why `r` is never edited, if the dataset says it is read-only (see
+    /// [`crate::dataset::Dataset::read_only`]).
+    pub(super) fn read_only_why(&self, r: ERef) -> Option<&'static str> {
+        crate::dataset::read_only_why(self.features.dataset()?.as_ref(), &self.store, r)
+    }
+
     /// A server that is only viewed, or signed in with an account that
     /// can't save: Save is hidden there, since edits can only be tried,
     /// never sent.
@@ -2006,6 +2044,7 @@ impl App {
         use crate::presets::Geom;
         self.set_stacks(scan.stacks);
         self.area_labels = scan.area_labels;
+        self.points_gen += 1;
         self.pois.clear();
         self.icon_vertices.clear();
         let mut cache = std::mem::take(&mut self.point_matches);
@@ -2051,8 +2090,8 @@ impl App {
     fn update_drag_target(&mut self, node: Id, w: [f64; 2], alt: bool) {
         let tol = self.tol();
         let parents = self.store.parent_ways(node).to_vec();
-        let near = self.index.nearest_node(w, tol, |id| id != node && self.node_editable(id));
-        let seg = || match self.index.nearest_segment(&self.store, w, tol, |x| self.way_editable(x) && !parents.contains(&x)) {
+        let near = self.index.nearest_node(w, tol, |id| id != node && self.node_editable(id) && self.read_only_why(ERef::node(id)).is_none());
+        let seg = || match self.index.nearest_segment(&self.store, w, tol, |x| self.way_snappable(x) && !parents.contains(&x)) {
             Some(Hit::Segment(way, i, q)) => Some((way, i, q)),
             _ => None,
         };
@@ -2174,14 +2213,30 @@ impl App {
         self.mode = Mode::Browse;
     }
 
-    /// True when some parent way has this node in its middle (or is closed).
+    /// The ways a split at this node would cut: those with the node in
+    /// their middle (or closed), leaving read-only ways alone.
+    pub(super) fn split_ways(&self, id: Id) -> Vec<Id> {
+        let mut ways = self.store.split_candidates(id, None);
+        if let Some(d) = self.features.dataset() {
+            ways.retain(|w| self.store.cur.ways.get(w).is_none_or(|w| !d.read_only(&w.tags)));
+        }
+        ways
+    }
+
+    /// True when some parent way that can change has this node in its
+    /// middle (or is closed).
     fn can_split(&self, id: Id) -> bool {
-        !self.store.split_candidates(id, None).is_empty()
+        !self.split_ways(id).is_empty()
     }
 
     fn split_selected(&mut self) {
         if let Some(ERef { kind: Kind::Node, id }) = self.selected {
-            let new = self.store.split_at(id);
+            if let Some(why) = self.read_only_why(ERef::node(id)) {
+                self.status = why.into();
+                return;
+            }
+            let ways = self.split_ways(id);
+            let new = if ways.is_empty() { Vec::new() } else { self.store.split_ways_at(id, Some(&ways)) };
             self.status = if new.is_empty() {
                 "Split needs a node in the middle of an open way".into()
             } else {
@@ -2530,7 +2585,8 @@ impl App {
             }
             ui.add_space(4.0);
         }
-        let can_edit = self.can_edit();
+        let read_only = self.read_only_why(r).is_some();
+        let can_edit = self.can_edit() && !read_only;
         self.with_plugins(|p, app| p.inspector_prepare(app, ui.ctx(), r, false));
         self.inspector.outer_of = (r.kind == Kind::Way && !crate::style::has_interesting_tags(e.tags()))
             .then(|| {
@@ -2583,15 +2639,15 @@ impl App {
         ui.horizontal(|ui| {
             if r.kind == Kind::Node
                 && self.can_split(r.id)
-                && ui.add_enabled(self.geometry_editable(), egui::Button::new("Split (X)")).clicked()
+                && ui.add_enabled(self.geometry_editable() && !read_only, egui::Button::new("Split (X)")).clicked()
             {
                 self.split_selected();
             }
             let closed = matches!(&e, Entity::Way(w) if w.is_closed());
-            if closed && ui.add_enabled(self.geometry_editable(), egui::Button::new("Circularize (O)")).clicked() {
+            if closed && ui.add_enabled(self.geometry_editable() && !read_only, egui::Button::new("Circularize (O)")).clicked() {
                 self.circularize_selected();
             }
-            if ui.add_enabled(self.geometry_editable(), egui::Button::new("Delete")).clicked() && !self.ask_delete(&[r], false) {
+            if ui.add_enabled(self.geometry_editable() && self.delete_read_only_why(r).is_none(), egui::Button::new("Delete")).clicked() && self.delete_read_only_why(r).is_none() && !self.ask_delete(&[r], false) {
                 self.store.delete(r);
                 self.stack_after_delete(r);
                 self.deselect();
@@ -2962,14 +3018,8 @@ impl eframe::App for App {
                 self.draw_menu(ctx);
                 self.delete_window(ctx);
                 self.draw_plugins(DrawSlot::OverMenu, ctx, &painter, rect, resp.hover_pos());
-                if self.cam.zoom < LOAD_ZOOM as f64 && self.auto_load {
-                    painter.text(
-                        rect.center_top() + egui::vec2(0.0, 20.0 + self.banner_height()),
-                        egui::Align2::CENTER_TOP,
-                        "Zoom in to 16 or more to load map data",
-                        egui::FontId::proportional(15.0),
-                        Color32::WHITE,
-                    );
+                if let Some((r, galley)) = self.zoom_message(&painter, rect) {
+                    painter.galley(r.min, galley, Color32::WHITE);
                 }
             });
         self.frame_steps.push(("central", ms_since(central0)));

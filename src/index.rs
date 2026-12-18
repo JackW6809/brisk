@@ -99,7 +99,14 @@ impl SpatialIndex {
 
     /// Nearest way segment within `tol` metres.
     pub fn nearest_segment(&self, store: &Store, p: [f64; 2], tol: f64, filter: impl Fn(Id) -> bool) -> Option<Hit> {
-        let mut best: Option<(f64, Hit)> = None;
+        self.nearest_segment_ranked(store, p, tol, filter, |_| 0)
+    }
+
+    /// Like [`Self::nearest_segment`], but among the segments within `tol`
+    /// the way with the highest `priority` wins, and the nearest of those.
+    /// With every priority equal it is the nearest segment, as before.
+    pub fn nearest_segment_ranked(&self, store: &Store, p: [f64; 2], tol: f64, filter: impl Fn(Id) -> bool, priority: impl Fn(Id) -> i32) -> Option<Hit> {
+        let mut best: Option<(i32, f64, Hit)> = None;
         for c in Self::cells_around(p, tol) {
             for &(wid, i) in self.segs.get(&c).into_iter().flatten() {
                 if !filter(wid) {
@@ -109,12 +116,15 @@ impl SpatialIndex {
                 let (Some(&na), Some(&nb)) = (w.nodes.get(i as usize), w.nodes.get(i as usize + 1)) else { continue };
                 let (Some(a), Some(b)) = (self.pos.get(&na), self.pos.get(&nb)) else { continue };
                 let (q, d) = closest_on_segment(p, *a, *b);
-                if d <= tol && best.is_none_or(|(bd, _)| d < bd) {
-                    best = Some((d, Hit::Segment(wid, i, q)));
+                if d <= tol {
+                    let pr = priority(wid);
+                    if best.is_none_or(|(bp, bd, _)| pr > bp || (pr == bp && d < bd)) {
+                        best = Some((pr, d, Hit::Segment(wid, i, q)));
+                    }
                 }
             }
         }
-        best.map(|b| b.1)
+        best.map(|b| b.2)
     }
 }
 
@@ -165,6 +175,32 @@ mod tests {
             let p = [mid[0] + off, mid[1] - off];
             assert!(matches!(idx.nearest_segment(&s, p, 50.0, |_| true), Some(Hit::Segment(1, 0, _))), "offset {off}");
         }
+    }
+
+    #[test]
+    fn a_higher_priority_way_wins_within_the_tolerance() {
+        // Ways 1 and 2 run side by side, 2 a little further from the pointer.
+        let mut g = Graph::default();
+        for (id, lat) in [(1, 52.0), (2, 52.0), (3, 52.00002), (4, 52.00002)] {
+            let lon = if id % 2 == 1 { -2.0 } else { -1.999 };
+            g.put(Entity::Node(Node { id, version: 1, lon, lat, tags: Tags::new() }));
+        }
+        g.put(Entity::Way(Way { id: 1, version: 1, nodes: vec![1, 2], tags: Tags::new() }));
+        g.put(Entity::Way(Way { id: 2, version: 1, nodes: vec![3, 4], tags: Tags::new() }));
+        let mut s = Store::new();
+        s.merge_loaded(g);
+        let mut idx = SpatialIndex::default();
+        idx.rebuild(&s);
+        let p = project(-1.9995, 52.0);
+        let way = |h: Option<Hit>| match h {
+            Some(Hit::Segment(w, ..)) => w,
+            _ => 0,
+        };
+        assert_eq!(way(idx.nearest_segment(&s, p, 10.0, |_| true)), 1, "the nearest, with no priorities");
+        assert_eq!(way(idx.nearest_segment_ranked(&s, p, 10.0, |_| true, |_| 0)), 1, "equal priorities change nothing");
+        assert_eq!(way(idx.nearest_segment_ranked(&s, p, 10.0, |_| true, |w| if w == 2 { 10 } else { 0 })), 2, "the higher priority wins");
+        // Out of tolerance it can't win.
+        assert_eq!(way(idx.nearest_segment_ranked(&s, project(-1.9995, 52.0), 0.5, |_| true, |w| if w == 2 { 10 } else { 0 })), 1);
     }
 
     #[test]

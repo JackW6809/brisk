@@ -7,7 +7,7 @@
 
 use crate::features::{Filter, Group};
 use crate::next_address::Addresses;
-use crate::osm::{Graph, Store, Tags, Way};
+use crate::osm::{ERef, Graph, Kind, Store, Tags, Way};
 use crate::presets::Presets;
 use std::collections::HashSet;
 
@@ -111,6 +111,25 @@ pub trait Dataset: Send + Sync {
         false
     }
 
+    /// True for a feature that is shown and can be selected, but is never
+    /// edited: the inspector shows its fields and tags read-only, and it
+    /// can't be deleted, moved, copied or reshaped, and nodes can't be
+    /// added into its segments (by midpoints, double-click or snapping).
+    /// Its points are not locked: a point shared with another feature can
+    /// still be moved, and one in the middle of it deleted, but the first
+    /// and last point of it can't be deleted. See [`read_only_why`] and
+    /// [`read_only_end_why`].
+    fn read_only(&self, _tags: &Tags) -> bool {
+        false
+    }
+
+    /// How much a way is preferred when a click is within reach of several
+    /// ways: the highest wins, then the nearest. Ways that draw on top of
+    /// others return more (default 0 for all, so the nearest wins).
+    fn pick_priority(&self, _tags: &Tags) -> i32 {
+        0
+    }
+
     /// What a tagged node is when points are stacked (see
     /// [`crate::stacks`]): an address point, a grade-separated crossing or
     /// a point of interest.
@@ -132,5 +151,145 @@ pub trait Dataset: Send + Sync {
     /// Why a way can't be moved, if it can't.
     fn move_blocked(&self, _store: &Store, _way: &Way) -> Option<&'static str> {
         None
+    }
+}
+
+/// Why `r` can't be edited, if the dataset says it is read-only
+/// ([`Dataset::read_only`]): its own tags say so. A point shared with a
+/// read-only way is not locked by it.
+pub fn read_only_why(d: &dyn Dataset, store: &Store, r: ERef) -> Option<&'static str> {
+    store.cur.get(r).is_some_and(|e| d.read_only(e.tags())).then_some("This feature is read-only")
+}
+
+/// Why the point `r` can't be deleted: it is the first or last point of a
+/// read-only way (deleting it would shorten the way), or one of too few
+/// points to leave the way a line (or a ring) once it is gone. A point in
+/// the middle of one can be deleted.
+pub fn read_only_end_why(d: &dyn Dataset, store: &Store, r: ERef) -> Option<&'static str> {
+    if r.kind != Kind::Node {
+        return None;
+    }
+    let mut why = None;
+    for w in store.parent_ways(r.id).iter().filter_map(|w| store.cur.ways.get(w)).filter(|w| d.read_only(&w.tags)) {
+        if w.nodes.first() == Some(&r.id) || w.nodes.last() == Some(&r.id) {
+            return Some("A point at the end of a read-only feature can't be deleted");
+        }
+        let left: std::collections::HashSet<_> = w.nodes.iter().filter(|n| **n != r.id).collect();
+        if left.len() < if w.is_closed() { 3 } else { 2 } {
+            why = Some("Deleting this point would delete a read-only feature");
+        }
+    }
+    why
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::osm::Id;
+
+    /// Ways tagged `locked=yes` are read-only.
+    struct Locked;
+
+    impl Dataset for Locked {
+        fn name(&self) -> &'static str {
+            "locked"
+        }
+        fn presets(&self, _osm: &Presets) -> Presets {
+            unreachable!("not asked")
+        }
+        fn groups(&self) -> &'static [Group] {
+            &[]
+        }
+        fn way_shown(&self, _: &Filter, _: i64, _: &Tags, _: bool) -> bool {
+            true
+        }
+        fn point_shown(&self, _: &Filter, _: &Tags) -> bool {
+            true
+        }
+        fn features_help(&self) -> &'static str {
+            ""
+        }
+        fn read_only(&self, tags: &Tags) -> bool {
+            tags.contains_key("locked")
+        }
+    }
+
+    #[test]
+    fn a_read_only_feature_is_refused_but_its_shared_points_are_not() {
+        let t = |kv: &[(&str, &str)]| -> Tags { kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() };
+        let mut store = Store::new();
+        let n: Vec<Id> = (0..5).map(|i| store.add_node(0.0, i as f64 * 0.001, Tags::new())).collect();
+        let locked = store.start_way(n[0], n[1]);
+        store.append_to_way(locked, n[2]);
+        let road = store.start_way(n[3], n[4]);
+        store.set_tags(ERef::way(locked), t(&[("locked", "yes")]));
+        store.set_tags(ERef::way(road), t(&[("highway", "residential")]));
+        let d = Locked;
+        assert_eq!(read_only_why(&d, &store, ERef::way(locked)), Some("This feature is read-only"));
+        assert!(read_only_why(&d, &store, ERef::way(road)).is_none());
+        // Its points are not locked by it, so a road through them can be edited.
+        assert!(read_only_why(&d, &store, ERef::node(n[0])).is_none());
+        assert!(read_only_why(&d, &store, ERef::node(n[1])).is_none());
+    }
+
+    #[test]
+    fn split_leaves_read_only_ways_alone() {
+        let t = |kv: &[(&str, &str)]| -> Tags { kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() };
+        let mut store = Store::new();
+        // A road and a read-only way both run through the middle node m.
+        let n: Vec<Id> = (0..5).map(|i| store.add_node(0.0, i as f64 * 0.001, Tags::new())).collect();
+        let m = n[2];
+        let road = store.start_way(n[0], m);
+        store.append_to_way(road, n[4]);
+        let locked = store.start_way(n[1], m);
+        store.append_to_way(locked, n[3]);
+        store.set_tags(ERef::way(locked), t(&[("locked", "yes")]));
+        store.set_tags(ERef::way(road), t(&[("highway", "residential")]));
+        let d = Locked;
+        let mut only: Vec<Id> = store.split_candidates(m, None);
+        only.retain(|w| !d.read_only(&store.cur.ways[w].tags));
+        assert_eq!(only, vec![road], "the read-only way is not a candidate");
+        let before = store.cur.ways[&locked].clone();
+        let new = store.split_ways_at(m, Some(&only));
+        assert_eq!(new.len(), 1, "only the road is split");
+        assert_eq!(store.cur.ways[&locked], before, "the read-only way is untouched");
+        assert_eq!(store.cur.ways.len(), 3);
+    }
+
+    #[test]
+    fn the_end_points_of_a_read_only_way_cannot_be_deleted() {
+        let t = |kv: &[(&str, &str)]| -> Tags { kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() };
+        let mut store = Store::new();
+        let n: Vec<Id> = (0..4).map(|i| store.add_node(0.0, i as f64 * 0.001, Tags::new())).collect();
+        let locked = store.start_way(n[0], n[1]);
+        store.append_to_way(locked, n[2]);
+        let road = store.start_way(n[2], n[3]);
+        store.set_tags(ERef::way(locked), t(&[("locked", "yes")]));
+        let d = Locked;
+        let why = Some("A point at the end of a read-only feature can't be deleted");
+        assert_eq!(read_only_end_why(&d, &store, ERef::node(n[0])), why, "first point");
+        assert_eq!(read_only_end_why(&d, &store, ERef::node(n[2])), why, "last point, shared with a road");
+        assert_eq!(read_only_end_why(&d, &store, ERef::node(n[1])), None, "a middle point may go");
+        assert_eq!(read_only_end_why(&d, &store, ERef::node(n[3])), None);
+        assert_eq!(read_only_end_why(&d, &store, ERef::way(road)), None, "only points");
+        // A ring of three points would stop being one.
+        let (a, b2, c) = (store.add_node(1.0, 0.0, Tags::new()), store.add_node(1.0, 0.001, Tags::new()), store.add_node(1.001, 0.0, Tags::new()));
+        let ring = store.start_way(a, b2);
+        store.append_to_way(ring, c);
+        store.append_to_way(ring, a);
+        store.set_tags(ERef::way(ring), t(&[("locked", "yes")]));
+        assert_eq!(read_only_end_why(&d, &store, ERef::node(b2)), Some("Deleting this point would delete a read-only feature"));
+        // Nothing is read-only by default.
+        struct Plain;
+        impl Dataset for Plain {
+            fn name(&self) -> &'static str { "plain" }
+            fn presets(&self, _osm: &Presets) -> Presets { unreachable!() }
+            fn groups(&self) -> &'static [Group] { &[] }
+            fn way_shown(&self, _: &Filter, _: i64, _: &Tags, _: bool) -> bool { true }
+            fn point_shown(&self, _: &Filter, _: &Tags) -> bool { true }
+            fn features_help(&self) -> &'static str { "" }
+        }
+        assert_eq!(read_only_end_why(&Plain, &store, ERef::node(n[0])), None);
+        assert_eq!(read_only_why(&Plain, &store, ERef::way(locked)), None);
     }
 }

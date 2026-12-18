@@ -15,7 +15,7 @@ impl App {
         let full_uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
         self.draw_view_cones(painter, rect, shown);
         if self.cam.zoom >= 17.0 {
-            for i in 0..self.icon_vertices.len() {
+            for i in self.icon_vertices_in_view(rect, 30.0) {
                 let (id, p) = self.icon_vertices[i];
                 let Some(w) = self.node_world(id) else { continue };
                 let s = self.cam.to_screen(w, rect);
@@ -33,7 +33,7 @@ impl App {
         let pin = pin_outline();
         let dataset = self.dataset().cloned();
         let mut apt_labels: Vec<(Pos2, String)> = Vec::new();
-        for i in 0..self.pois.len() {
+        for i in self.pois_in_view(rect, 30.0) {
             let (id, p) = self.pois[i];
             let Some(w) = self.node_world(id) else { continue };
             let s = self.cam.to_screen(w, rect);
@@ -106,8 +106,8 @@ impl App {
         if self.cam.zoom < VIEW_CONE_MIN_ZOOM {
             return;
         }
-        let vertices = self.icon_vertices.iter().map(|(id, _)| *id);
-        let points = self.pois.iter().map(|(id, _)| *id).filter(|id| !self.stack_hides(*id) && self.point_as_vertex(*id));
+        let vertices = self.icon_vertices_in_view(rect, 30.0).into_iter().map(|i| self.icon_vertices[i].0);
+        let points = self.pois_in_view(rect, 30.0).into_iter().map(|i| self.pois[i].0).filter(|id| !self.stack_hides(*id) && self.point_as_vertex(*id));
         let fill = Color32::from_rgba_unmultiplied(0x33, 0x33, 0x33, 191);
         let stroke = Stroke::new(0.75_f32, Color32::from_rgba_unmultiplied(0xff, 0xff, 0xff, 191));
         let cone = view_cone();

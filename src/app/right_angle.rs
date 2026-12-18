@@ -92,7 +92,7 @@ impl App {
         }
         let tol = self.tol();
         if self.index.nearest_node(w, tol, |id| self.node_editable(id) || nodes.contains(&id)).is_some()
-            || self.index.nearest_segment(&self.store, w, tol, |x| x != wid && self.way_editable(x)).is_some()
+            || self.index.nearest_segment(&self.store, w, tol, |x| x != wid && self.way_snappable(x)).is_some()
         {
             return None;
         }
