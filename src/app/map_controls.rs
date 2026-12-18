@@ -441,11 +441,29 @@ impl App {
         p.text(base + vec2(0.0, -10.0), Align2::LEFT_BOTTOM, zoom, FontId::proportional(11.0), Color32::from_white_alpha(200));
     }
 
-    pub(super) fn status_bar(&self, ui: &mut egui::Ui) {
+    /// "Brisk X is available" with Download, Skip this version and a close
+    /// button, when a newer release is known.
+    fn update_notice(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some(r) = self.updates.available().cloned() else { return };
+        ui.separator();
+        ui.label(format!("Brisk {} is available", r.version()));
+        if ui.small_button("Download").clicked() {
+            ctx.open_url(egui::OpenUrl::new_tab(r.page()));
+        }
+        if ui.small_button("Skip this version").clicked() {
+            self.updates.skip();
+        }
+        if ui.small_button("✕").on_hover_text("Hide until Brisk starts again").clicked() {
+            self.updates.close();
+        }
+    }
+
+    pub(super) fn status_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let pos = self.pointer_coords().unwrap_or_default();
         let loading = self.loaded.values().filter(|s| **s == TileLoad::Loading).count();
         ui.horizontal(|ui| {
             ui.label(&self.status);
+            self.update_notice(ui, ctx);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.monospace(pos).on_hover_text("Shift+K copies the coordinates under the mouse");
                 if loading > 0 {

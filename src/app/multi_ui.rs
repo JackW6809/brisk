@@ -315,8 +315,10 @@ impl App {
         // that isn't OSM's, and no outside lookups (taginfo, Wikidata) off
         // OSM.
         let (taginfo_off, hide_tags) = self.dataset().map_or((false, None), |d| (d.taginfo_off(), d.hide_tags()));
+        let tag_limit = self.dataset().map_or(Some(crate::editor::MAX_LEN), |d| d.tag_len_limit());
         self.multi_edit.inspector.taginfo_off = taginfo_off;
         self.multi_edit.inspector.hide_tags = hide_tags;
+        self.multi_edit.inspector.tag_limit = tag_limit;
         let mut edited = None;
         egui::CollapsingHeader::new(RichText::new("Fields").strong()).default_open(true).show(ui, |ui| {
             edited = self.multi_edit.inspector.multi_fields(ui, &ids, &common, &mixed, &self.presets, editable);

@@ -58,6 +58,12 @@ pub trait Dataset: Send + Sync {
         false
     }
 
+    /// The longest key or value, in characters, the data's server takes
+    /// (None: no limit). OSM's is 255 characters, not bytes.
+    fn tag_len_limit(&self) -> Option<usize> {
+        Some(crate::editor::MAX_LEN)
+    }
+
     /// Tags the inspector hides behind a toggle.
     fn hide_tags(&self) -> Option<TagHider> {
         None

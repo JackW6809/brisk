@@ -454,6 +454,10 @@ pub struct App {
     pub(crate) places: Arc<std::sync::Mutex<Option<(String, Result<Vec<(String, String, f64, f64)>, String>)>>>,
     pub(crate) focus_search: bool,
     pub(crate) show_perf: bool,
+    /// The look for a newer Brisk release (notice, Help pane).
+    pub(crate) updates: crate::update_check::Checker,
+    /// The map slides along when the side panel opens, closes or resizes.
+    pub(crate) map_follows_panel: bool,
     /// "Show my location": the running location service, and whether the
     /// map has already been moved to the first fix.
     pub(crate) locator: Option<crate::location::Locator>,
@@ -669,6 +673,8 @@ impl App {
             places: Default::default(),
             focus_search: false,
             show_perf: false,
+            updates: crate::update_check::Checker::new(!opts.bench && opts.shot.is_none()),
+            map_follows_panel: true,
             locator: None,
             map_rect: Rect::NOTHING,
             menu: None,
@@ -2547,8 +2553,10 @@ impl App {
         // A plugin's data may have attributes that aren't OSM tags: then
         // never ask taginfo.
         let (taginfo_off, hide_tags) = self.dataset().map_or((false, None), |d| (d.taginfo_off(), d.hide_tags()));
+        let tag_limit = self.dataset().map_or(Some(crate::editor::MAX_LEN), |d| d.tag_len_limit());
         self.inspector.taginfo_off = taginfo_off;
         self.inspector.hide_tags = hide_tags;
+        self.inspector.tag_limit = tag_limit;
         let presets_name = self.dataset().map_or(crate::recent_presets::OSM_NAME, |d| d.name());
         self.inspector.recent = self.recent_presets.list(presets_name).to_vec();
         self.inspector.same_block = self.select_blocked(r, &select_similar::SelectAsk::Same);
@@ -2650,6 +2658,7 @@ impl eframe::App for App {
 
         let t = Instant::now();
         self.poll_messages();
+        self.updates.tick(ctx);
         self.frame_steps.push(("poll", ms_since(t)));
 
         if self.drag.is_none() && self.moving.is_none() {
@@ -2803,7 +2812,7 @@ impl eframe::App for App {
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| self.toolbar(ui));
         self.frame_steps.push(("toolbar", ms_since(t)));
         let t = Instant::now();
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| self.status_bar(ui));
+        egui::TopBottomPanel::bottom("status").show(ctx, |ui| self.status_bar(ui, ctx));
         self.frame_steps.push(("status", ms_since(t)));
         // Panels go before the central map; "Load data in view" uses last frame's view.
         let last_view = self.view;
@@ -2863,11 +2872,15 @@ impl eframe::App for App {
                 let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
                 view = rect;
                 // The side panel opening, closing or being resized moves the
-                // map's left edge. Keep the map still on screen instead of
-                // re-centring it in the space left.
+                // map's left edge. Either slide the map with it, or keep it
+                // still on screen instead of re-centring it in the space left.
                 let old = self.map_rect;
                 if old.is_positive() && rect.left() != old.left() && rect.right() == old.right() && rect.top() == old.top() {
-                    self.cam.center = self.cam.to_world(rect.center(), old);
+                    self.cam.center = if self.map_follows_panel {
+                        panel_push_center(&self.cam, old, rect.left() - old.left())
+                    } else {
+                        self.cam.to_world(rect.center(), old)
+                    };
                     if let Some(m) = &mut self.menu {
                         m.view = (self.cam.center, self.cam.zoom);
                     }
@@ -3053,6 +3066,38 @@ fn haversine(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
 }
 
 
+
+/// Map centre after the left edge moved by `d` points, with the map sliding
+/// along: what was at the old left edge is now at the new one.
+fn panel_push_center(cam: &crate::geo::Camera, old: egui::Rect, d: f32) -> [f64; 2] {
+    cam.to_world(old.center() - egui::vec2(d / 2.0, 0.0), old)
+}
+
+#[cfg(test)]
+mod panel_push_tests {
+    use super::panel_push_center;
+    use crate::geo::Camera;
+    use super::egui::{pos2, Rect};
+
+    #[test]
+    fn old_left_edge_lands_on_new_left_edge() {
+        let cam = Camera { center: [100.0, 50.0], zoom: 16.0 };
+        let old = Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 600.0));
+        let d = 300.0;
+        let new = Rect::from_min_max(pos2(d, 0.0), pos2(1000.0, 600.0));
+        let before = cam.to_world(pos2(old.left(), 300.0), old);
+        let moved = Camera { center: panel_push_center(&cam, old, d), ..cam };
+        let after = moved.to_world(pos2(new.left(), 300.0), new);
+        assert!((before[0] - after[0]).abs() < 1e-6 && (before[1] - after[1]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn no_move_is_a_no_op() {
+        let cam = Camera { center: [100.0, 50.0], zoom: 16.0 };
+        let old = Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 600.0));
+        assert_eq!(panel_push_center(&cam, old, 0.0), cam.center);
+    }
+}
 
 #[cfg(test)]
 mod snap_tests {

@@ -127,5 +127,6 @@ pub mod taginfo;
 pub mod test_support;
 pub mod turns;
 pub mod tiles;
+pub mod update_check;
 pub mod upgrade;
 pub mod validate;

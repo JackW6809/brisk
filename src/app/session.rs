@@ -34,6 +34,7 @@ pub struct SavedSession {
     /// Map features hidden, for OSM (a plugin keeps its own).
     pub hidden_osm: Option<Vec<String>>,
     pub auto_load: Option<bool>,
+    pub map_follows_panel: Option<bool>,
     pub check_all: Option<bool>,
     pub lock_geometry: Option<bool>,
     /// The side-panel pane that was open.
@@ -153,6 +154,7 @@ impl App {
             self.features.set_hidden(crate::features::OSM_NAME, crate::features::OSM, h);
         }
         self.auto_load = s.auto_load.unwrap_or(self.auto_load);
+        self.map_follows_panel = s.map_follows_panel.unwrap_or(self.map_follows_panel);
         self.qa.notes_on = s.notes_layer.unwrap_or(self.qa.notes_on);
         self.qa.osmose_on = s.osmose_layer.unwrap_or(self.qa.osmose_on);
         self.geometry_locked = s.lock_geometry.unwrap_or(self.geometry_locked);
@@ -205,6 +207,7 @@ impl App {
             imagery_offsets: Some(self.tiles.offsets.clone()),
             hidden_osm: Some(self.features.hidden_keys(crate::features::OSM_NAME, crate::features::OSM)),
             auto_load: Some(self.auto_load),
+            map_follows_panel: Some(self.map_follows_panel),
             check_all: Some(self.issue_scope == crate::validate::Scope::Everything),
             lock_geometry: Some(self.geometry_locked),
             pane: if demo && matches!(self.pane, Pane::Plugin(_)) { previous.pane.clone() } else { Some(pane_name(self.pane).to_string()) },

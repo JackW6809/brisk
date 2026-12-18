@@ -15,6 +15,8 @@ use std::collections::HashMap;
 mod fields;
 #[path = "editor_schedule.rs"]
 mod schedule;
+#[path = "editor_tagtext.rs"]
+mod tagtext;
 #[path = "editor_values.rs"]
 mod values;
 #[path = "editor_widgets.rs"]
@@ -119,6 +121,11 @@ pub struct Inspector {
     /// Turn taginfo lookups off (e.g. offline use, or data whose
     /// attributes aren't OSM keys). The app sets it each frame.
     pub taginfo_off: bool,
+    /// The longest key or value a tag can have (None: no limit). The app
+    /// sets it each frame.
+    pub tag_limit: Option<usize>,
+    /// Keys whose JSON value is open in the list.
+    json_open: std::collections::HashSet<String>,
     /// Values a semiCombo already holds, kept out of its add list.
     combo_hide: Vec<String>,
     /// Open this key's combo on the next draw (for screenshots).
@@ -153,6 +160,11 @@ pub struct Inspector {
 }
 
 impl Inspector {
+    /// The tag text boxes' character limit.
+    fn char_limit(&self) -> usize {
+        self.tag_limit.unwrap_or(usize::MAX)
+    }
+
     /// What a plugin's field widgets keep: one value of type `T` for each
     /// life, made when first asked for.
     pub fn state<T: Default + 'static>(&mut self, life: Life) -> &mut T {
@@ -173,6 +185,7 @@ impl Inspector {
         let keep = Inspector {
             taginfo: self.taginfo.clone(),
             taginfo_off: self.taginfo_off,
+            tag_limit: self.tag_limit,
             hide_tags: self.hide_tags,
             show_meta: self.show_meta,
             open_combo: self.open_combo.take(),
@@ -733,6 +746,9 @@ impl Inspector {
     /// A plain text field with popular values from taginfo under it.
     fn text_suggest(&mut self, ui: &mut egui::Ui, key: &str, hint: &str, out: &mut Tags) -> bool {
         let tag_info = (!self.taginfo_off).then_some(&self.taginfo);
+        // set_value keeps MAX_LEN, so a preset field does too; longer
+        // values are edited in the tag list.
+        let limit = MAX_LEN;
         let buf = self.buf.entry(key.to_string()).or_insert_with(|| out.get(key).cloned().unwrap_or_default());
         // For screenshots (--combo field:KEY=TEXT): focused, with text typed.
         let typed = self.open_combo.as_deref().and_then(|c| c.strip_prefix("field:")?.strip_prefix(key)?.strip_prefix('=')).map(str::to_string);
@@ -741,7 +757,7 @@ impl Inspector {
             self.shot_suggest = self.open_combo.take();
         }
         let force = self.shot_suggest.as_deref().is_some_and(|c| c.strip_prefix("field:").and_then(|c| c.strip_prefix(key)).is_some_and(|c| c.starts_with('=')));
-        let (_, apply) = suggest_text(ui, tag_info, Suggest::Values(key), buf, None, hint, force);
+        let (_, apply) = suggest_text(ui, tag_info, Suggest::Values(key), buf, None, hint, force, limit);
         apply && set_value(out, key, buf)
     }
 
@@ -944,20 +960,28 @@ impl Inspector {
                 }
             });
             if self.text_view {
+                let limit = self.tag_limit;
+                let rows = (self.tag_text.lines().count() + 1).clamp(6, 24);
+                let mut layouter = |ui: &egui::Ui, text: &str, wrap: f32| {
+                    let job = tagtext::highlight(ui, text, limit, wrap);
+                    ui.fonts(|f| f.layout_job(job))
+                };
                 ui.add(
                     egui::TextEdit::multiline(&mut self.tag_text)
                         .font(egui::TextStyle::Monospace)
-                        .desired_rows(6)
-                        .desired_width(f32::INFINITY),
+                        .desired_rows(rows)
+                        .desired_width(f32::INFINITY)
+                        .layouter(&mut layouter),
                 );
-                let parsed = parse_tags(&self.tag_text);
+                let parsed = parse_tags(&self.tag_text, limit);
                 ui.horizontal(|ui| {
                     let changed = parsed.as_ref().is_ok_and(|t| t != tags);
                     if ui.add_enabled(changed, egui::Button::new("Apply tags")).clicked() {
                         out = parsed.clone().ok();
                     }
                     if let Err(line) = &parsed {
-                        ui.colored_label(Color32::LIGHT_RED, format!("bad line: {line}"));
+                        let msg = tagtext::bad_line_message(line, limit);
+                        ui.add(egui::Label::new(RichText::new(msg).color(Color32::LIGHT_RED)).truncate());
                     }
                 });
                 return;
@@ -982,7 +1006,16 @@ impl Inspector {
             let force_value = |k: &str| shot.strip_prefix("value:").and_then(|x| x.split_once('=')).is_some_and(|(sk, _)| sk == k);
             let last = self.rows.len().saturating_sub(1);
             let tag_info = (!self.taginfo_off).then_some(&self.taginfo);
+            let limit = self.char_limit();
             let w = ui.available_width() - 52.0;
+            // The key column fits the longest key, within 30-50% of the width.
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let widest = self
+                .rows
+                .iter()
+                .map(|r| ui.fonts(|f| f.layout_no_wrap(r.1.clone(), font.clone(), Color32::WHITE).size().x))
+                .fold(0.0f32, f32::max);
+            let key_w = (widest + 20.0).clamp(w * 0.30, w * 0.50);
             let pick_block = self.select_block.clone();
             let mut ask = None;
             for (i, (was, k, v)) in self.rows.iter_mut().enumerate() {
@@ -990,17 +1023,40 @@ impl Inspector {
                 if hiding && !was.is_empty() && was == k && self.hide_tags.is_some_and(|h| (h.is_hidden)(k)) {
                     continue;
                 }
-                ui.horizontal(|ui| {
+                let shown = ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     let fk = force_key(k);
-                    let (kr, k_apply) = suggest_text(ui, tag_info, Suggest::Keys, k, Some(egui::vec2(w * 0.42, 20.0)), "key", fk);
+                    let (kr, k_apply) = suggest_text(ui, tag_info, Suggest::Keys, k, Some(egui::vec2(key_w, 20.0)), "key", fk, limit);
                     if self.focus_new_row && i == last {
                         kr.request_focus();
                         self.focus_new_row = false;
                     }
                     let key_now = k.trim().to_string();
                     let fv = force_value(&key_now);
-                    let (_, v_apply) = suggest_text(ui, tag_info, Suggest::Values(&key_now), v, Some(egui::vec2(w * 0.58 - 4.0, 20.0)), "value", fv);
+                    if !key_now.is_empty() {
+                        kr.on_hover_text(&key_now);
+                    }
+                    // Only a saved value shows as JSON: one being typed
+                    // keeps its box until it is applied.
+                    let unsaved = was.is_empty() || was != k || tags.get(was.as_str()) != Some(&*v);
+                    let json = if unsaved { None } else { tagtext::parse_json(v) };
+                    let mut v_apply = false;
+                    if let Some(j) = &json {
+                        let open = self.json_open.contains(&key_now);
+                        if ui.small_button(if open { "▾" } else { "▸" }).on_hover_text("Show the JSON").clicked() {
+                            if open {
+                                self.json_open.remove(&key_now);
+                            } else {
+                                self.json_open.insert(key_now.clone());
+                            }
+                        }
+                        let text = tagtext::summary(j);
+                        ui.add_sized(egui::vec2(w - key_w - 28.0, 20.0), egui::Label::new(text).truncate())
+                            .on_hover_text("A JSON value: edit it in the Text view");
+                    } else {
+                        let size = Some(egui::vec2(w - key_w - 4.0, 20.0));
+                        v_apply = suggest_text(ui, tag_info, Suggest::Values(&key_now), v, size, "value", fv, limit).1;
+                    }
                     commit |= k_apply || v_apply;
                     // Only for a tag as it is saved, not one being typed.
                     let saved = (!was.is_empty() && was == k).then(|| tags.get(was.as_str())).flatten();
@@ -1015,7 +1071,14 @@ impl Inspector {
                     if ui.small_button("×").on_hover_text("Remove tag").clicked() {
                         remove = Some(i);
                     }
+                    json
                 });
+                if let Some(j) = shown.inner.filter(|_| self.json_open.contains(k.trim())) {
+                    egui::Frame::new().fill(ui.visuals().faint_bg_color).inner_margin(4.0).show(ui, |ui| {
+                        let job = tagtext::json_tree(ui, &j);
+                        ui.add(egui::Label::new(job).wrap());
+                    });
+                }
             }
             if ask.is_some() {
                 self.select_ask = ask;

@@ -245,20 +245,16 @@ pub(super) fn title_case(k: &str) -> String {
     }
 }
 
-/// Parses "key=value" lines. Returns the bad line on error.
-pub fn parse_tags(text: &str) -> Result<Tags, String> {
+/// Parses "key=value" lines. Returns the bad line on error. `limit` is the
+/// longest key or value in characters (None: no limit).
+pub fn parse_tags(text: &str, limit: Option<usize>) -> Result<Tags, String> {
     let mut t = Tags::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
-        let Some((k, v)) = line.split_once('=') else { return Err(line.to_string()) };
-        let (k, v) = (k.trim(), v.trim());
-        // OSM's limit is 255 characters (not bytes) for keys and values.
-        if k.is_empty() || v.is_empty() || k.chars().count() > MAX_LEN || v.chars().count() > MAX_LEN {
-            return Err(line.to_string());
-        }
+        let Ok((k, v)) = super::tagtext::check_line(line, limit) else { return Err(line.to_string()) };
         t.insert(k.to_string(), v.to_string());
     }
     Ok(t)
@@ -435,20 +431,27 @@ mod tests {
         assert!(rows_to_tags(&mut rows).is_empty());
     }
 
+    const LIM: Option<usize> = Some(255);
+
     #[test]
     fn tag_text_parses_like_id() {
-        let t = parse_tags("highway = residential\n\nname=A=B Road\n  note=x;y  \n").unwrap();
+        let t = parse_tags("highway = residential\n\nname=A=B Road\n  note=x;y  \n", LIM).unwrap();
         assert_eq!(t, tags(&[("highway", "residential"), ("name", "A=B Road"), ("note", "x;y")]));
         // A later line for the same key wins, as in iD.
-        assert_eq!(parse_tags("ref=A1\nref=A2").unwrap(), tags(&[("ref", "A2")]));
-        assert_eq!(parse_tags("no equals sign"), Err("no equals sign".into()));
-        assert!(parse_tags("=value").is_err());
-        assert!(parse_tags("key=").is_err());
+        assert_eq!(parse_tags("ref=A1\nref=A2", LIM).unwrap(), tags(&[("ref", "A2")]));
+        assert_eq!(parse_tags("no equals sign", LIM), Err("no equals sign".into()));
+        assert!(parse_tags("=value", LIM).is_err());
+        assert!(parse_tags("key=", LIM).is_err());
         // 255 characters is fine even when they take more bytes.
         let long = "é".repeat(255);
-        assert!(parse_tags(&format!("name:fr={long}")).is_ok());
-        assert!(parse_tags(&format!("{long}=x")).is_ok());
-        assert!(parse_tags(&format!("name={long}é")).is_err());
+        assert!(parse_tags(&format!("name:fr={long}"), LIM).is_ok());
+        assert!(parse_tags(&format!("{long}=x"), LIM).is_ok());
+        assert!(parse_tags(&format!("name={long}é"), LIM).is_err());
+        // A long JSON value passes with no limit and not with 255.
+        let json = format!("signs={{\"name\":\"{}\"}}", "x".repeat(330));
+        assert!(json.len() > 330);
+        assert!(parse_tags(&json, None).is_ok());
+        assert!(parse_tags(&json, LIM).is_err());
     }
 
     #[test]

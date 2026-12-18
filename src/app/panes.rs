@@ -345,6 +345,7 @@ impl App {
         }
         ui.add_space(8.0);
         ui.collapsing("Developer", |ui| {
+            ui.checkbox(&mut self.map_follows_panel, "Move the map when the side panel opens");
             ui.checkbox(&mut self.show_perf, "Show frame times in the status bar");
             ui.small("The benchmark pans and zooms the map for 600 frames and reports frame times.");
             if ui.add_enabled(self.bench.is_none(), egui::Button::new("Run benchmark")).clicked() {
@@ -823,6 +824,21 @@ impl App {
             if i % 2 == 0 {
                 ui.painter().rect_filled(r.response.rect.expand(2.0), 3.0, ui.visuals().faint_bg_color);
             }
+        }
+        ui.add_space(12.0);
+        ui.strong("Updates");
+        ui.horizontal(|ui| {
+            if ui.add_enabled(!self.updates.running(), egui::Button::new("Check for updates…")).clicked() {
+                self.updates.check_now(ui.ctx());
+            }
+            ui.small(format!("Brisk {}", crate::update_check::CURRENT));
+        });
+        if let Some(m) = &self.updates.message {
+            ui.label(m);
+        }
+        let mut auto = self.updates.enabled();
+        if ui.checkbox(&mut auto, "Check for updates automatically").on_hover_text("Once a day, Brisk asks GitHub for the newest release.").changed() {
+            self.updates.set_enabled(auto);
         }
     }
 

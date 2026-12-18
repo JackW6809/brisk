@@ -53,6 +53,10 @@ A source can also send request headers (`"headers": [["Name", "value"], ...]`), 
 
 Mapillary needs your own client token, in `~/.config/brisk/mapillary_token` or `BRISK_MAPILLARY_TOKEN`. Brisk ships no token. Panoramax needs none.
 
+## Update checks
+
+Once a day Brisk asks GitHub for its newest release (`api.github.com`, nothing about you or your edits is sent). If there is a newer one, the status bar says so, with Download and Skip this version. The Help pane has "Check for updates…" and a switch to turn the daily check off; what it learned is kept in `~/.config/brisk/update_check.json`. `BRISK_NO_UPDATE_CHECK` turns it off for a run, and `--bench` and `--shot` never check.
+
 ## Other kinds of server
 An entry can have a `"kind"`. With none, or a kind no plugin knows, it is a plain OSM API server. A plugin can add kinds of its own; every other key in the entry is kept as it is and handed to that plugin's backend, so a plugin can read its own settings from servers.json without Brisk knowing about them.
 
@@ -86,6 +90,7 @@ The **Developer** section of the Map data pane shows frame times in the status b
 | `BRISK_NO_DISPLAY_LINK` | Any value: on macOS, don't pace frames with the display link; repaint as fast as asked. | `src/pacing.rs` |
 | `BRISK_BENCH_TRAVEL` | Any value, with `--bench`: pan steadily and load as it goes, instead of the preloaded loop. | `src/app/mod.rs` |
 | `BRISK_PROF` | Any value: print the steps of every frame that takes over 16 ms to stderr. | `src/app/mod.rs` |
+| `BRISK_NO_UPDATE_CHECK` | Any value: don't look for a newer release in this run. | `src/update_check.rs` |
 | `BRISK_DEBUG_MENU` | Any value: print when the right-click menu opens and closes, and why. | `src/app/menu_ui.rs` |
 
 A plugin can have variables of its own; they are listed in its own README.

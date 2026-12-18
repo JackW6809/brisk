@@ -1,7 +1,7 @@
 //! Small reusable egui widgets of the editor: the taginfo suggestion text
 //! box, preset icons, a row of choice buttons and the direction arrow.
 
-use super::{set_value, MAX_LEN};
+use super::set_value;
 use crate::osm::model::Tags;
 use crate::presets::{IconCache, Presets};
 use eframe::egui::{self, Color32, RichText};
@@ -21,6 +21,7 @@ pub(super) const MAX_SUGGESTIONS: usize = 8;
 /// ↓/↑ and Enter. Returns the box and whether to apply its text now: it
 /// lost focus (other than to the list) or a suggestion was picked.
 /// `force_open` shows the list without focus (for screenshots).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn suggest_text(
     ui: &mut egui::Ui,
     taginfo: Option<&crate::taginfo::Taginfo>,
@@ -29,8 +30,9 @@ pub(super) fn suggest_text(
     size: Option<egui::Vec2>,
     hint: &str,
     force_open: bool,
+    limit: usize,
 ) -> (egui::Response, bool) {
-    let edit = egui::TextEdit::singleline(text).hint_text(hint).char_limit(MAX_LEN);
+    let edit = egui::TextEdit::singleline(text).hint_text(hint).char_limit(limit);
     let resp = match size {
         Some(s) => ui.add_sized(s, edit),
         None => ui.add(edit.desired_width(f32::INFINITY)),
