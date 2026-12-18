@@ -211,6 +211,8 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -226,7 +228,23 @@ jobs:
         run: |
           cd dist
           sha256sum * > SHA256SUMS.txt
-          cat > notes.md <<'NOTES'
+          # The release notes start with this version's section of CHANGELOG.md.
+          ver="${TAG#v}"
+          awk -v ver="$ver" '
+            /^## \[/ { if (on) exit; on = (index($0, "## [" ver "]") == 1); next }
+            /^\[[^]]+\]: / { if (on) exit }
+            on { print }
+          ' "$GITHUB_WORKSPACE/CHANGELOG.md" > changelog.md
+          if ! grep -q '[^[:space:]]' changelog.md; then
+            if [ "$DRAFT" = "true" ]; then
+              echo "::warning::CHANGELOG.md has no entry for $ver"
+            else
+              echo "::error::CHANGELOG.md has no entry for $ver. A release needs a changelog entry."
+              exit 1
+            fi
+            : > changelog.md
+          fi
+          cat > downloads.md <<'NOTES'
           ## Downloads
 
           MACOS_LINE
@@ -240,7 +258,13 @@ jobs:
           else
             mac='- **macOS** (Apple silicon and Intel): unzip and move `Brisk.app` to Applications. The app isn'"'"'t notarised: the first time you open it, macOS blocks it; then choose **Open Anyway** in System Settings → Privacy & Security.'
           fi
-          awk -v line="$mac" '$0 == "MACOS_LINE" { print line; next } { print }' notes.md > notes.tmp && mv notes.tmp notes.md
+          awk -v line="$mac" '$0 == "MACOS_LINE" { print line; next } { print }' downloads.md > downloads.tmp
+          if [ -s changelog.md ]; then
+            { cat changelog.md; echo; cat downloads.tmp; } > notes.md
+          else
+            cp downloads.tmp notes.md
+          fi
+          rm -f changelog.md downloads.md downloads.tmp
           flags=""
           [ "$DRAFT" = "true" ] && flags="$flags --draft"
           [ "$PRERELEASE" = "true" ] && flags="$flags --prerelease"
