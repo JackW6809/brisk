@@ -17,6 +17,9 @@ services:
       - "127.0.0.1:3001:3001"
     environment:
       TZ: ${TZ:-Europe/London}
+      # Settings the script reads, passed through from your shell.
+      OSM_ONDEMAND_PINNED: ${OSM_ONDEMAND_PINNED:-}
+      OSM_ONDEMAND_MAX_PBF_MB: ${OSM_ONDEMAND_MAX_PBF_MB:-2048}
     volumes:
       - ${OSM_ONDEMAND_DIR:-${HOME}/osm-test-server/ondemand}:/data
       - /var/run/docker.sock:/var/run/docker.sock

@@ -104,13 +104,15 @@ pub(super) fn suggest_text(
     } else {
         (resp.rect.left_top() - egui::vec2(0.0, 2.0), egui::Align2::LEFT_BOTTOM)
     };
-    let area = egui::Area::new(id).order(egui::Order::Foreground).pivot(pivot).fixed_pos(pos).show(ui.ctx(), |ui| {
+    // The area too: by default it senses clicks in a way that takes focus.
+    let area = egui::Area::new(id).order(egui::Order::Foreground).sense(egui::Sense::CLICK).pivot(pivot).fixed_pos(pos);
+    let area = area.show(ui.ctx(), |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             ui.set_width(resp.rect.width().max(180.0) - 12.0);
             ui.spacing_mut().item_spacing.y = 2.0;
             for (i, s) in list.iter().enumerate() {
                 let row = ui.horizontal(|ui| {
-                    let label = ui.selectable_label(sel == Some(i), &s.value);
+                    let label = suggestion_row(ui, id.with(i), sel == Some(i), &s.value);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(RichText::new(crate::taginfo::count_text(s.count)).small().color(weak));
                     });
@@ -144,6 +146,36 @@ pub(super) fn suggest_text(
         });
     }
     (resp, apply)
+}
+
+/// A selectable label that can't take the keyboard focus. Tab gives the
+/// focus to the next widget drawn, and a row of a list that is about to
+/// close would drop it, leaving the next keys to the map's shortcuts.
+fn suggestion_row(ui: &mut egui::Ui, id: egui::Id, selected: bool, text: &str) -> egui::Response {
+    let pad = ui.spacing().button_padding;
+    let galley = egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Button);
+    let size = egui::vec2(galley.size().x + 2.0 * pad.x, (galley.size().y + 2.0 * pad.y).max(ui.spacing().interact_size.y));
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    // CLICK alone: Sense::click() is also focusable.
+    let resp = ui.interact(rect, id, egui::Sense::CLICK);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, text));
+    let visuals = ui.style().interact_selectable(&resp, selected);
+    if selected || resp.hovered() {
+        let back = rect.expand(visuals.expansion);
+        ui.painter().rect(back, visuals.corner_radius, visuals.weak_bg_fill, visuals.bg_stroke, egui::StrokeKind::Inside);
+    }
+    ui.painter().galley(rect.left_center() + egui::vec2(pad.x, -galley.size().y / 2.0), galley, visuals.text_color());
+    resp
+}
+
+/// Draws `add` under an id of its own, so that what comes or goes above it
+/// doesn't change its boxes' ids (egui would then drop the focus).
+pub(crate) fn steady<R>(ui: &mut egui::Ui, salt: impl std::hash::Hash, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let inner = ui.push_id(salt, add).inner;
+    // egui 0.31 also seeds a child's ids with its place in the parent, which
+    // push_id counts up by one: take that back (the count wraps).
+    ui.skip_ahead_auto_ids(usize::MAX);
+    inner
 }
 
 pub(super) fn preset_icon(ui: &mut egui::Ui, presets: &Presets, icons: &mut IconCache, i: u32, size: f32) {

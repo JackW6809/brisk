@@ -100,6 +100,25 @@ pub struct IdSearch {
     pub value: String,
 }
 
+/// A place search a plugin offers (see [`Plugin::place_search`]).
+#[derive(Clone)]
+pub struct PlaceSearch {
+    /// What the search covers, for the row that starts it.
+    pub label: String,
+    /// Looks the text up; runs on a background thread.
+    pub search: Arc<dyn Fn(&str) -> Result<Vec<Place>, String> + Send + Sync>,
+}
+
+/// One result of a place search.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place {
+    pub title: String,
+    /// The row's second line.
+    pub detail: String,
+    pub lon: f64,
+    pub lat: f64,
+}
+
 /// Which point in the map click's order a plugin is asked about it (see
 /// [`Plugin::map_click`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -262,6 +281,12 @@ pub trait Plugin {
     /// A save to the server went through, and the map is being read again.
     fn saved(&mut self, _app: &mut App) {}
 
+    /// Brisk is closing (the window's button or Quit), and the unsaved edits
+    /// and the session are written already. No more frames are run, and the
+    /// process ends when every plugin has returned: finish here whatever
+    /// mustn't be left half done. It can't be refused, so bound any wait.
+    fn quitting(&mut self, _app: &mut App) {}
+
     /// Why saving can't go ahead now, and the geometry is locked, if it
     /// can't: asked often, so keep it cheap. (The Save button is hidden.)
     fn save_blocked(&self, _app: &App) -> Option<EditLock> {
@@ -289,6 +314,11 @@ pub trait Plugin {
 
     /// An id typed in the search box that means a lookup by tag.
     fn id_search(&self, _query: &str) -> Option<IdSearch> {
+        None
+    }
+
+    /// A search for places anywhere on the current server, beyond the loaded data.
+    fn place_search(&self, _app: &App) -> Option<PlaceSearch> {
         None
     }
 

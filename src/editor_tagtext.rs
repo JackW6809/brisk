@@ -4,6 +4,7 @@
 
 use eframe::egui::{self, text::LayoutJob, Color32, FontId, Stroke, TextFormat};
 use serde_json::Value;
+use std::borrow::Cow;
 
 /// Why a "key=value" line is not a tag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,15 +25,40 @@ impl LineError {
     }
 }
 
-/// Splits a line into its trimmed key and value, or says what is wrong.
+/// A key or value as read: one written as a JSON string (quotes at both
+/// ends) is decoded, anything else is taken as typed.
+pub fn unquote(s: &str) -> Cow<'_, str> {
+    match s.starts_with('"').then(|| serde_json::from_str::<String>(s).ok()).flatten() {
+        Some(x) => Cow::Owned(x),
+        None => Cow::Borrowed(s),
+    }
+}
+
+/// Splits a line at its "=", passing over one inside a quoted key.
+fn split_line(line: &str) -> Option<(&str, &str)> {
+    if line.starts_with('"') {
+        let mut strings = serde_json::Deserializer::from_str(line).into_iter::<String>();
+        if matches!(strings.next(), Some(Ok(_))) {
+            let (k, rest) = line.split_at(strings.byte_offset());
+            if let Some(v) = rest.trim_start().strip_prefix('=') {
+                return Some((k, v));
+            }
+        }
+    }
+    line.split_once('=')
+}
+
+/// Splits a line into its trimmed key and value as written (see
+/// [`unquote`]), or says what is wrong.
 /// `limit` is the longest key or value in characters (None: no limit).
 pub fn check_line(line: &str, limit: Option<usize>) -> Result<(&str, &str), LineError> {
-    let Some((k, v)) = line.trim().split_once('=') else { return Err(LineError::NoEquals) };
+    let Some((k, v)) = split_line(line.trim()) else { return Err(LineError::NoEquals) };
     let (k, v) = (k.trim(), v.trim());
-    if k.is_empty() || v.is_empty() {
+    let (key, value) = (unquote(k), unquote(v));
+    if key.is_empty() || value.is_empty() {
         return Err(LineError::Empty);
     }
-    if limit.is_some_and(|n| k.chars().count() > n || v.chars().count() > n) {
+    if limit.is_some_and(|n| key.chars().count() > n || value.chars().count() > n) {
         return Err(LineError::TooLong);
     }
     Ok((k, v))

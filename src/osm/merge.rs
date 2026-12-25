@@ -51,7 +51,6 @@ fn pick<T: PartialEq + Clone>(base: &T, local: &T, remote: &T, what: &str, clash
 /// Merges `local` (your edit of `base`) with `remote` (the server's newest
 /// copy; `None` if it was deleted there).
 pub fn merge(base: &Entity, local: Option<&Entity>, remote: Option<&Entity>) -> Merge {
-    let mut clashes = Vec::new();
     match (local, remote) {
         (None, None) => Merge::Clean(None),
         (None, Some(r)) => {
@@ -64,33 +63,7 @@ pub fn merge(base: &Entity, local: Option<&Entity>, remote: Option<&Entity>) -> 
         }
         (Some(_), None) => Merge::Conflict(vec!["it was deleted on the server, but you changed it".into()]),
         (Some(l), Some(r)) => {
-            let tags = merge_tags(base.tags(), l.tags(), r.tags(), &mut clashes);
-            let merged = match (base, l, r) {
-                (Entity::Node(b), Entity::Node(l), Entity::Node(r)) => {
-                    let (lon, lat) = pick(&(b.lon, b.lat), &(l.lon, l.lat), &(r.lon, r.lat), "position", &mut clashes);
-                    let mut n = l.clone();
-                    n.lon = lon;
-                    n.lat = lat;
-                    n.tags = tags;
-                    n.version = r.version;
-                    Entity::Node(n)
-                }
-                (Entity::Way(b), Entity::Way(l), Entity::Way(r)) => {
-                    let mut w = l.clone();
-                    w.nodes = pick(&b.nodes, &l.nodes, &r.nodes, "shape (node list)", &mut clashes);
-                    w.tags = tags;
-                    w.version = r.version;
-                    Entity::Way(w)
-                }
-                (Entity::Relation(b), Entity::Relation(l), Entity::Relation(r)) => {
-                    let mut x = l.clone();
-                    x.members = pick(&b.members, &l.members, &r.members, "members", &mut clashes);
-                    x.tags = tags;
-                    x.version = r.version;
-                    Entity::Relation(x)
-                }
-                _ => return Merge::Conflict(vec!["entity types differ".into()]),
-            };
+            let (merged, clashes) = onto(base, l, r);
             if clashes.is_empty() {
                 Merge::Clean(Some(merged))
             } else {
@@ -100,6 +73,41 @@ pub fn merge(base: &Entity, local: Option<&Entity>, remote: Option<&Entity>) -> 
     }
 }
 
+/// Your changes from `base` to `local`, made on `remote` instead: the
+/// server's change wherever you made none, yours wherever both changed the
+/// same thing. Also says what clashed.
+pub fn onto(base: &Entity, local: &Entity, remote: &Entity) -> (Entity, Vec<String>) {
+    let mut clashes = Vec::new();
+    let tags = merge_tags(base.tags(), local.tags(), remote.tags(), &mut clashes);
+    let merged = match (base, local, remote) {
+        (Entity::Node(b), Entity::Node(l), Entity::Node(r)) => {
+            let (lon, lat) = pick(&(b.lon, b.lat), &(l.lon, l.lat), &(r.lon, r.lat), "position", &mut clashes);
+            let mut n = l.clone();
+            n.lon = lon;
+            n.lat = lat;
+            n.tags = tags;
+            n.version = r.version;
+            Entity::Node(n)
+        }
+        (Entity::Way(b), Entity::Way(l), Entity::Way(r)) => {
+            let mut w = l.clone();
+            w.nodes = pick(&b.nodes, &l.nodes, &r.nodes, "shape (node list)", &mut clashes);
+            w.tags = tags;
+            w.version = r.version;
+            Entity::Way(w)
+        }
+        (Entity::Relation(b), Entity::Relation(l), Entity::Relation(r)) => {
+            let mut x = l.clone();
+            x.members = pick(&b.members, &l.members, &r.members, "members", &mut clashes);
+            x.tags = tags;
+            x.version = r.version;
+            Entity::Relation(x)
+        }
+        _ => return (local.clone(), vec!["entity types differ".into()]),
+    };
+    (merged, clashes)
+}
+
 fn same_shape(a: &Entity, b: &Entity) -> bool {
     match (a, b) {
         (Entity::Node(a), Entity::Node(b)) => a.lon == b.lon && a.lat == b.lat,
@@ -107,15 +115,6 @@ fn same_shape(a: &Entity, b: &Entity) -> bool {
         (Entity::Relation(a), Entity::Relation(b)) => a.members == b.members,
         _ => false,
     }
-}
-
-/// "Keep mine": your version, re-based on the server's version number.
-pub fn keep_mine(local: Option<&Entity>, remote: Option<&Entity>) -> Option<Entity> {
-    let mut e = local?.clone();
-    if let Some(r) = remote {
-        set_version(&mut e, r.version());
-    }
-    Some(e)
 }
 
 pub fn set_version(e: &mut Entity, v: u32) {

@@ -26,7 +26,7 @@ What a plugin can hook into:
 - **Panes and windows:** `panes` and `pane_ui` (a side pane with a rail button), `pane_section` (add to or take over a part of the editor's own panes), `toolbar`, `control_buttons`, `banner`, `windows`.
 - **Input:** `keys`, `shortcut_rows` (rows for the Help pane), `map_click`, `hover_hit`, `marker_hit`, `mode_click`, `dropped_files`, `on_escape`, `id_search`.
 - **Editing rules:** `validate` and `extra_issues` (checks in the Issues pane), `save_blocked` (why saving or moving geometry is refused), `source_presets` (extra changeset sources), `inspector_ui`.
-- **The app's life:** `parse_args` and `cli_command` (command line), `frame`, `start`, `after_load`, `refreshed`, `server_changed`, `saved`, `save_session` and `load_session` (kept in session.json under the plugin's own keys), `bench_start`.
+- **The app's life:** `parse_args` and `cli_command` (command line), `frame`, `start`, `after_load`, `refreshed`, `server_changed`, `saved`, `quitting` (Brisk is closing: finish work that mustn't be left half done, with a bounded wait, as quitting can't be refused), `save_session` and `load_session` (kept in session.json under the plugin's own keys), `bench_start`.
 - **Demo mode:** `demo_blocked` and `demo_changed`.
 
 Run `cargo doc --open` for the full list, with what each hook is asked and when.
@@ -72,7 +72,8 @@ python3 scripts/osm_ondemand.py serve        # http://localhost:3001 -> :3000
 
 Every request goes to the server unchanged. Before a map call (`/api/0.6/map?bbox=…`, the call Brisk and iD load data with), the proxy imports each z15 tile in the box that isn't loaded yet:
 - The data comes from [Geofabrik](https://download.geofabrik.de) extracts, never the live OSM API. For each tile the proxy picks the smallest Geofabrik region that holds it, downloads that region's `.osm.pbf` at most once a day, and cuts the tile out with `osmium extract --strategy complete_ways`.
-- The tile is written straight into the database with SQL. Anything already there (from a neighbouring tile, the initial import or a local edit) is skipped, so a way crossing a tile edge is stored once and comes back whole. Imported data belongs to user 1 and import changeset 1.
+- The tile is written straight into the database with SQL. Anything already there (from a neighbouring tile, the initial import or a local edit) is skipped, so a way crossing a tile edge is stored once and comes back whole. Imported data belongs to user 1 and import changeset 1, so both must exist: on a fresh server, make the test user first and save one small edit with it before using the proxy.
+- If a tile can't be imported (its region is too big, Geofabrik can't be reached, changeset 1 is missing), the map call is answered with error 503 and the reason, not with an empty map. The import is tried again after 5 minutes.
 - Once an hour, tiles not requested for 24 hours are purged, from the current and history tables. What a live tile, a kept way or a kept relation still uses stays, and so does anything edited or created locally.
 - Tiles touching a pinned box (`OSM_ONDEMAND_PINNED="W,S,E,N"`, none by default) are pinned. They count as loaded, so nothing is imported over the benchmark data, and they are never purged.
 
@@ -132,7 +133,9 @@ While you move the map, iD slides the old SVG with a CSS transform and redraws i
 | --- | --- |
 | `src/main.rs`, `src/run.rs` | command line: the app, `seed`, `selftest`, `sign-in`, `sign-out`, and any a plugin adds |
 | `src/app/session.rs` | remembers the last session |
+| `src/app/sends.rs` | notes, Osmose marks and sign-outs being sent: a quit waits for them and the upload under way, 20 s at most |
 | `src/app/mod.rs` | the window: input, drawing, loading, upload, merge, benchmark |
+| `src/app/held_input.rs` | a tap that arrives in one frame while a text box has the focus is taken over two |
 | `src/app/panes.rs` | toolbar, side-panel panes, map controls, search, status bar |
 | `src/app/menu_ui.rs` | the right-click menu |
 | `src/app/ops_ui.rs`, `src/osm/ops.rs` | Square, Merge, Rotate and Extract |
@@ -151,7 +154,7 @@ While you move the map, iD slides the old SVG with a CSS transform and redraws i
 | `src/validate.rs` | iD-style issue checks |
 | `src/notes.rs`, `src/osmose.rs`, `src/app/qa_ui.rs` | OpenStreetMap notes and Osmose issues layers |
 | `src/features.rs` | Map features groups |
-| `src/region.rs`, `src/location.rs` | rough country lookup (mph or km/h), "Show my location" |
+| `src/region.rs`, `src/region_borders.rs`, `src/location.rs` | country lookup (mph or km/h) and iD's borders for it, "Show my location" |
 | `src/datefmt.rs` | dates and times in this computer's format |
 | `src/streetlevel.rs`, `src/app/photos_ui.rs` | street-level photos: Panoramax and Mapillary coverage, the photo viewer |
 | `src/seed.rs`, `src/selftest.rs` | test-server seeding and the self-test |

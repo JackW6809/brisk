@@ -484,3 +484,12 @@ mod tests {
         assert!(v.iter().any(|s| s.value == "surface"), "{v:?}");
     }
 }
+
+#[cfg(test)]
+impl Taginfo {
+    /// Puts a reply for `key` in the cache, so a test needs no request.
+    pub(crate) fn seed(&self, key: &str, values: &[&str]) {
+        let list = values.iter().map(|v| Suggestion { value: v.to_string(), count: 1, description: None }).collect();
+        self.cache.lock().unwrap().insert(Query::Values { key: key.to_string(), like: String::new() }, Values::Ready(list));
+    }
+}

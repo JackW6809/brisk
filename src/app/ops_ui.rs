@@ -65,7 +65,7 @@ impl App {
 
     /// Extract: a vertex with tags of its own.
     pub(super) fn extract_item(&self, r: ERef, big: bool) -> Option<Item> {
-        if !self.osm_ops_here() || r.kind != Kind::Node || self.store.parent_ways(r.id).is_empty() {
+        if !self.osm_ops_here() || r.kind != Kind::Node || self.features.standalone(&self.store, r.id) {
             return None;
         }
         let tags = &self.store.cur.nodes.get(&r.id)?.tags;
@@ -128,9 +128,14 @@ impl App {
             };
             out.push(Item { op: Op::Rotate, disabled, tip: "Rotate these features around their center point." });
         }
+        if let Some(why) = refs.iter().find_map(|r| self.dataset().and_then(|d| crate::dataset::shape_locked_why(d.as_ref(), &self.store, *r))) {
+            for it in out.iter_mut().filter(|i| matches!(i.op, Op::Circularize | Op::Merge)) {
+                it.disabled = Some(why.to_string());
+            }
+        }
         let disabled = big.then(|| "These can't be deleted because not enough of them are currently visible.".to_string());
         out.push(Item { op: Op::Delete, disabled, tip: "Delete these permanently." });
-        if let Some(why) = refs.iter().find_map(|r| self.delete_read_only_why(*r)) {
+        if let Some(why) = refs.iter().find_map(|r| self.delete_blocked_why(*r)) {
             for it in out.iter_mut().filter(|i| i.op == Op::Delete) {
                 it.disabled.get_or_insert_with(|| why.to_string());
             }
@@ -146,6 +151,8 @@ impl App {
     /// Runs a multi-selection's menu item (or key), refused for the same
     /// reasons the menu greys it out.
     pub(super) fn run_multi_op(&mut self, op: Op) {
+        // A dragged node goes back first: the operation may remove it.
+        self.cancel_drag();
         self.finish_move(false);
         if let Some(lock) = self.save_block() {
             self.status = lock.geometry;
@@ -181,7 +188,7 @@ impl App {
         }
         let ways: Vec<Id> = refs.iter().filter(|r| r.kind == Kind::Way).map(|r| r.id).collect();
         let points: Vec<Id> =
-            refs.iter().filter(|r| r.kind == Kind::Node && self.store.parent_ways(r.id).is_empty()).map(|r| r.id).collect();
+            refs.iter().filter(|r| r.kind == Kind::Node && self.features.standalone(&self.store, r.id)).map(|r| r.id).collect();
         if ways.len() == refs.len() {
             return match self.store.join_blocked(&ways) {
                 None => Ok(MergePlan::Join(ways)),

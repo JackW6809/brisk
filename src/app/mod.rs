@@ -15,6 +15,7 @@ mod custom_imagery_ui;
 mod custom_ui;
 mod delete_ui;
 mod draw;
+mod held_input;
 mod imagery_offset_ui;
 mod info_ui;
 mod labels;
@@ -32,6 +33,7 @@ mod point_grid;
 mod right_angle;
 mod saved_edits;
 mod select_similar;
+mod sends;
 mod session;
 mod stacks_ui;
 pub use session::SavedSession;
@@ -51,6 +53,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 const LOAD_ZOOM: u32 = 16;
+
+/// Whether the map at `center` should be drawn from a new origin. Vertices
+/// are f32 metres from the origin, which zoomed in shows as pixels of error
+/// some hundreds of kilometres out. Zoomed out it doesn't show, and panning
+/// there would rebuild the map over and over.
+fn needs_new_origin(origin: [f64; 2], center: [f64; 2], zoom: f64) -> bool {
+    zoom >= f64::from(LOAD_ZOOM) && (center[0] - origin[0]).hypot(center[1] - origin[1]) > 100_000.0
+}
 const MAX_PARALLEL_LOADS: usize = 4;
 
 pub(crate) enum Msg {
@@ -60,7 +70,7 @@ pub(crate) enum Msg {
     /// id and its status.
     BackendSaved { gen: u64, result: Result<(String, String), String> },
     /// Some edited features changed on the server since they were loaded.
-    Remote { gen: u64, remote: Vec<(ERef, Option<Entity>)>, nodes: Graph },
+    Remote { gen: u64, remote: Vec<(ERef, Option<Entity>)>, nodes: Graph, gone: Vec<Id> },
     /// Browser sign-in finished: the token and the user's display name.
     SignedIn { server: usize, result: Result<(String, String), String> },
     /// A feature's OSM history came back (Info panel).
@@ -237,7 +247,7 @@ fn scan_points(store: &crate::osm::Store, features: &crate::features::Filter) ->
             continue;
         }
         let parents = store.parent_ways(n.id);
-        if parents.is_empty() {
+        if features.standalone(store, n.id) {
             if n.id < 0 || features.point_shown(&n.tags) {
                 tagged.push((n.id, true));
             }
@@ -314,6 +324,12 @@ pub struct App {
     /// map and rebuilt every frame (`geo` then holds everything else).
     pub(crate) drag_scope: Option<style::Scope>,
     pub(crate) live_geo: Option<Arc<Geometry>>,
+    /// Ways and points a plugin added with [`App::add_data_now`] that the
+    /// full map doesn't have yet: drawn from `added_geo` until it does.
+    pub(crate) added: style::Scope,
+    /// What `added` draws, apart from `live_geo` (a drag's or move's copy), and its upload number.
+    pub(crate) added_geo: Option<(u64, Arc<Geometry>)>,
+    added_history: (usize, usize),
     /// Tagged lone nodes, drawn as pins in the overlay, with their preset.
     pub(crate) pois: Vec<(Id, Option<u32>)>,
     /// Named areas: way, label position (Mercator metres), size in m².
@@ -393,8 +409,16 @@ pub struct App {
     pub source_tag: String,
     /// Text typed into the Sources "Add…" box.
     pub(crate) source_custom: String,
-    /// Turn restrictions: the junction node and the neighbour node of the chosen "from" road.
-    pub(crate) turn_from: Option<(Id, Id)>,
+    /// Turn restrictions: the junction node, the neighbour node of the chosen
+    /// "from" road, and that road (None from --turn-from, which names none).
+    pub(crate) turn_from: Option<(Id, Id, Option<Id>)>,
+    /// The other roads along the chosen one's stretch when it was chosen.
+    pub(crate) turn_beside: Vec<Id>,
+    /// The ids the chosen road has gone by.
+    pub(crate) turn_chosen: Vec<Id>,
+    /// The diagram as fitted at the last click in it: junction, map revision
+    /// after the click, centre and zoom.
+    pub(crate) turn_view: Option<(Id, u64, [f64; 2], f64)>,
     /// How many via ways the turn diagram follows (0 to 2).
     pub(crate) turn_via: usize,
     pub(crate) confirm_live: bool,
@@ -405,6 +429,8 @@ pub struct App {
     pub(crate) signing_in: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The status bar's text.
     pub status: String,
+    /// A text box had the keys as the last frame ended (see `esc_pressed`).
+    typing: bool,
     pub(crate) frame_dts: VecDeque<f32>,
     pub(crate) cpu_ms: VecDeque<f32>,
     /// This frame's CPU time per step, for the benchmark.
@@ -455,9 +481,9 @@ pub struct App {
     /// What the side panel shows when nothing is selected.
     pub pane: Pane,
     pub(crate) search: String,
-    /// Worldwide place search (Nominatim, OSM only): the query and its
-    /// results (name, type, lon, lat), filled by a background thread.
-    pub(crate) places: Arc<std::sync::Mutex<Option<(String, Result<Vec<(String, String, f64, f64)>, String>)>>>,
+    /// Worldwide place search (Nominatim, or a plugin's search): the query and its
+    /// results, filled by a background thread.
+    pub(crate) places: Arc<std::sync::Mutex<Option<(String, Result<Vec<crate::plugin::Place>, String>)>>>,
     pub(crate) focus_search: bool,
     pub(crate) show_perf: bool,
     /// The look for a newer Brisk release (notice, Help pane).
@@ -491,6 +517,8 @@ pub struct App {
     /// Screenshot runs: a real right-click (press and release) to send at
     /// this point on the next frame, to test the menu as a user opens it.
     pub(crate) fake_right_click: Option<([f64; 2], u8)>,
+    /// Events waiting for the next frame (see held_input).
+    held_input: Vec<egui::Event>,
     /// When the selection glow last restarted (after a move), egui seconds.
     pub(crate) glow_from: f64,
     /// Custom map data (GPX, GeoJSON or KML) from the Map data pane.
@@ -523,7 +551,7 @@ pub struct App {
     /// point), for the presets' country and size they were made with:
     /// loaded data doesn't change, and matching every tagged node after
     /// each map build grew slow with lots loaded.
-    point_matches: (Option<&'static str>, usize, HashMap<(Id, u32, bool), Option<u32>>),
+    point_matches: (Option<&'static str>, usize, HashMap<(Id, u32, usize, bool), Option<u32>>),
     pub(crate) issue_scope: crate::validate::Scope,
     /// The issue last clicked in the Issues pane, ringed on the map.
     pub(crate) focus_issue: Option<[f64; 2]>,
@@ -541,6 +569,10 @@ pub struct App {
     pub(crate) session_checked: Instant,
     /// Unsaved edits kept on disk across a crash or quit (saved_edits.rs).
     pub(crate) kept: saved_edits::KeptEdits,
+    /// Notes and the like being sent, which a quit waits for.
+    sends: sends::Sends,
+    /// For `on_exit`, which is given none.
+    ctx: egui::Context,
 }
 
 pub(crate) struct Conflict {
@@ -553,6 +585,31 @@ impl App {
     /// The session as last loaded or saved, if one is in use.
     pub fn saved_session(&self) -> Option<&SavedSession> {
         self.session_saved.as_ref()
+    }
+
+    /// Brisk is quitting: waits for the upload under way and for what else
+    /// is being sent, all until the one `until`. Returns the names of the
+    /// sends that didn't finish.
+    fn finish_sending(&mut self, until: Instant) -> Vec<&'static str> {
+        // An upload under way may still go through.
+        if self.uploading {
+            match saved_edits::wait_for_upload(&self.rx, self.gen, until) {
+                Some(Ok(())) => {
+                    self.uploading = false;
+                    self.kept.uploaded();
+                }
+                Some(Err(e)) => {
+                    // There is no window left to say it in.
+                    eprintln!("The last upload failed: {e}");
+                    self.uploading = false;
+                    self.kept.upload_failed(&e, self.original.as_mut().unwrap_or(&mut self.store));
+                    self.write_kept(true);
+                }
+                // The file says so already.
+                None => eprintln!("{}", saved_edits::unanswered()),
+            }
+        }
+        self.sends.finish(until)
     }
 
     /// Runs `f` on each plugin with `&mut App`. The plugins are taken out of
@@ -624,6 +681,9 @@ impl App {
             last_build: Instant::now(),
             drag_scope: None,
             live_geo: None,
+            added: style::Scope { live: true, ..Default::default() },
+            added_geo: None,
+            added_history: (0, 0),
             pois: Vec::new(),
             area_labels: Vec::new(),
             icon_vertices: Vec::new(),
@@ -671,7 +731,8 @@ impl App {
             },
             open_server_menu: opts.pane.as_deref() == Some("servers"),
             shot_stack: opts.pane.as_deref() == Some("stack"),
-            rail_open: opts.pane.as_deref().is_some_and(|p| !matches!(p, "servers" | "menu" | "original")),
+            // A feature picked on the command line is shown in the panel.
+            rail_open: opts.select.is_some() || opts.pane.as_deref().is_some_and(|p| !matches!(p, "servers" | "menu" | "original")),
             side_width: None,
             side_asked: None,
             rail_prev: (None, Pane::Start),
@@ -690,6 +751,7 @@ impl App {
             original_on_load: opts.pane.as_deref() == Some("original"),
             menu_on_pick: opts.pane.as_deref() == Some("menu"),
             fake_right_click: None,
+            held_input: Vec::new(),
             glow_from: 0.0,
             custom: custom_ui::CustomLayer::default(),
             imagery_form: Default::default(),
@@ -725,13 +787,17 @@ impl App {
             keep_upload_settings: false,
             source_tag: String::new(),
             source_custom: String::new(),
-            turn_from: opts.turn_from.and_then(|nb| opts.select.as_deref()?.strip_prefix("node/")?.parse().ok().map(|n| (n, nb))),
+            turn_from: opts.turn_from.and_then(|nb| opts.select.as_deref()?.strip_prefix("node/")?.parse().ok().map(|n| (n, nb, None))),
+            turn_beside: Vec::new(),
+            turn_chosen: Vec::new(),
+            turn_view: None,
             turn_via: opts.turn_via,
             confirm_live: false,
             uploading: false,
             whoami: None,
             signing_in: None,
             status: "Ready".into(),
+            typing: false,
             frame_dts: VecDeque::new(),
             cpu_ms: VecDeque::new(),
             frame_steps: Vec::new(),
@@ -770,6 +836,8 @@ impl App {
             session_checked: Instant::now(),
             plugins: std::mem::take(&mut opts.plugins),
             kept: saved_edits::KeptEdits::new(!opts.bench && opts.shot.is_none()),
+            sends: Default::default(),
+            ctx: cc.egui_ctx.clone(),
         };
         app.with_plugins(|p, app| p.start(app));
         app.sync_mode();
@@ -873,10 +941,24 @@ impl App {
 
     // ------------------------------------------------------------ loading
 
-    fn visible_load_tiles(&self, rect: Rect) -> Vec<(u32, u32)> {
+    /// The first and last load tile in view, across and down.
+    fn load_tile_range(&self, rect: Rect) -> ((u32, u32), (u32, u32)) {
         let (a, b, c, d) = self.cam.bbox(rect);
         let (x0, y1) = lonlat_to_tile(a, b, LOAD_ZOOM);
         let (x1, y0) = lonlat_to_tile(c, d, LOAD_ZOOM);
+        ((x0, x1), (y0, y1))
+    }
+
+    /// How many tiles [`Self::visible_load_tiles`] would list. Zoomed out
+    /// that is billions, so ask this first.
+    fn visible_load_tile_count(&self, rect: Rect) -> u64 {
+        let ((x0, x1), (y0, y1)) = self.load_tile_range(rect);
+        let span = |a: u32, b: u32| (u64::from(b) + 1).saturating_sub(u64::from(a));
+        span(x0, x1) * span(y0, y1)
+    }
+
+    fn visible_load_tiles(&self, rect: Rect) -> Vec<(u32, u32)> {
+        let ((x0, x1), (y0, y1)) = self.load_tile_range(rect);
         let mut out = Vec::new();
         for x in x0..=x1 {
             for y in y0..=y1 {
@@ -933,6 +1015,58 @@ impl App {
         self.status = format!("Loaded tile {tile:?}: {n} new entities in {ms} ms");
     }
 
+    /// Adds a small amount of data (what a plugin read for one feature) and
+    /// shows it at once: it is drawn and can be picked in this frame's
+    /// paint, not when the background map build and tile loads go quiet.
+    /// What was there already is left as it is. Returns how many entities
+    /// were new. Meant for a few features; tiles still go through the
+    /// normal path.
+    pub fn add_data_now(&mut self, g: Graph) -> usize {
+        let (ways, nodes): (Vec<Id>, Vec<Id>) = (g.ways.keys().copied().collect(), g.nodes.keys().copied().collect());
+        if let Some(real) = self.original.as_mut() {
+            real.merge_loaded(g.clone());
+        }
+        let n = self.store.merge_loaded(g);
+        if n == 0 || self.origin.is_none() {
+            return n;
+        }
+        // Drawn: the new ways (and the points among them) apart from the main map.
+        self.added.ways.extend(ways.into_iter().filter(|w| self.store.cur.ways.contains_key(w)));
+        self.added.nodes.extend(nodes.into_iter().filter(|n| self.store.parent_ways(*n).is_empty()));
+        self.refresh_added();
+        // Picked: the index has them now, as after an edit.
+        if self.drag.is_none() && self.moving.is_none() && self.index.revision != self.store.revision {
+            self.index.rebuild(&self.store);
+        }
+        n
+    }
+
+    /// Draws what [`Self::add_data_now`] added, in a copy of its own next to
+    /// the main map and a drag's copy. What a drag or Move is carrying is
+    /// left out (its copy wins).
+    fn refresh_added(&mut self) {
+        let Some(origin) = self.origin else { return };
+        self.added_history = (self.store.undo.len(), self.store.redo.len());
+        let mut scope = self.added.clone();
+        if let Some(d) = &self.drag_scope {
+            scope.ways.retain(|w| !d.ways.contains(w));
+            scope.nodes.retain(|n| !d.nodes.contains(n));
+        }
+        if scope.ways.is_empty() && scope.nodes.is_empty() {
+            self.added_geo = None;
+            return;
+        }
+        let gen = self.added_geo.as_ref().map_or(1, |(g, _)| g + 1);
+        self.added_geo = Some((gen, Arc::new(style::build_scoped(&self.store, origin, &self.features, &scope))));
+    }
+
+    /// The added data is done: the full map has it.
+    fn clear_added(&mut self) {
+        self.added.ways.clear();
+        self.added.nodes.clear();
+        self.added_geo = None;
+    }
+
     /// Clears what the next changeset starts from, unless the user ticked "keep".
     /// (The sources are never cleared by an upload, so only the comment goes.)
     fn after_upload_reset(&mut self) {
@@ -941,13 +1075,29 @@ impl App {
         }
     }
 
+    /// Takes the built map off the screen, for data with a new origin: the
+    /// old one would be drawn from there until the new build lands.
+    fn drop_drawn(&mut self) {
+        self.geo_gen += 1;
+        // Freed on another thread, as when a build is swapped in.
+        let old = std::mem::take(&mut self.geo);
+        std::thread::spawn(move || drop(old));
+        self.live_geo = None;
+        // The pins and names with it.
+        self.set_points(PointScan { stacks: Default::default(), area_labels: Vec::new(), tagged: Vec::new() });
+    }
+
     fn reset_data(&mut self) {
         // A move in progress is put back before the store is cleared or swapped.
         self.finish_move(false);
         // A delete still waiting for its answer was about the old data.
         self.delete_ask = None;
+        // The safety tick was for saving to the server as it was.
+        self.confirm_live = false;
         self.gen += 1;
         self.held_tiles.clear();
+        // Conflicts are about the old data.
+        self.conflicts.clear();
         // Keep the last address placed: its temporary node goes with the store.
         // An address whose point was undone is dropped first, then what's
         // left is no longer tied to a node.
@@ -959,9 +1109,9 @@ impl App {
             l.source = None;
         }
         self.store.clear();
-        self.kept.store_cleared();
-        // A worker's build is of the old data, and revisions can repeat.
+        // A worker's build is of the old data.
         self.build_job = None;
+        self.clear_added();
         self.index = SpatialIndex::default();
         self.loaded.clear();
         self.tile_retry.clear();
@@ -973,6 +1123,9 @@ impl App {
         // Stacks are of the old data too.
         self.stacks = Default::default();
         self.stack_ui = Default::default();
+        // A reload may bring a node back changed under the same version
+        // (some servers have none), so the matches are made again.
+        self.point_matches = Default::default();
     }
 
     /// Reads the map data again with the server's current settings (a
@@ -1034,12 +1187,12 @@ impl App {
                         }
                     }
                 }
-                Msg::Remote { gen, remote, nodes } => {
+                Msg::Remote { gen, remote, nodes, gone } => {
                     if gen != self.gen {
                         continue;
                     }
                     self.uploading = false;
-                    self.merge_remote(remote, nodes);
+                    self.merge_remote(remote, nodes, gone);
                 }
                 Msg::History { key, result } => self.history_arrived(key, result),
                 Msg::WhoAmI { server, text } => {
@@ -1099,11 +1252,15 @@ impl App {
                                     if skipped.len() > 5 { format!(" and {} more", skipped.len() - 5) } else { String::new() }
                                 ));
                             }
+                            self.kept.uploaded();
                             self.after_upload_reset();
                             self.confirm_live = false;
                             self.reset_data();
                         }
-                        Err(e) => self.status = format!("Upload failed (edits kept): {e}"),
+                        Err(e) => {
+                            self.kept.upload_failed(&e, self.original.as_mut().unwrap_or(&mut self.store));
+                            self.status = format!("Upload failed (edits kept): {e}");
+                        }
                     }
                 }
                 Msg::BackendSaved { gen, result } => {
@@ -1118,13 +1275,17 @@ impl App {
                                 Some(b) => b.saved_message(&server, &tx, &status),
                                 None => format!("Saved to {}: {tx} {status}", server.name),
                             };
+                            self.kept.uploaded();
                             self.after_upload_reset();
                             self.confirm_live = false;
                             self.reset_data();
                             self.deselect();
                             self.with_plugins(|p, app| p.saved(app));
                         }
-                        Err(e) => self.status = format!("Save failed (edits kept): {e}"),
+                        Err(e) => {
+                            self.kept.upload_failed(&e, self.original.as_mut().unwrap_or(&mut self.store));
+                            self.status = format!("Save failed (edits kept): {e}");
+                        }
                     }
                 }
             }
@@ -1250,7 +1411,7 @@ impl App {
     /// Is this node drawn: a shown point, or a vertex of a shown way?
     fn node_shown(&self, id: Id) -> bool {
         let pw = self.store.parent_ways(id);
-        if pw.is_empty() {
+        if self.features.standalone(&self.store, id) {
             // Address Points only show (and can only be picked) from z17.
             if self.cam.zoom < APT_MIN_ZOOM && self.store.cur.nodes.get(&id).is_some_and(|n| self.is_dot_point(&n.tags)) {
                 return false;
@@ -1303,13 +1464,16 @@ impl App {
         if !self.node_shown(id) || self.read_only_why(ERef::node(id)).is_some() {
             return false;
         }
+        if self.features.dataset().is_some_and(|d| d.drag_blocked(&self.store, id).is_some()) {
+            return false;
+        }
         if self.only_reference(id) {
             return false;
         }
         if self.shape_vertex(id) {
             return self.shape_open(id);
         }
-        if self.cam.zoom >= 18.0 || self.selected == Some(ERef::node(id)) || self.store.parent_ways(id).is_empty() {
+        if self.cam.zoom >= 18.0 || self.selected == Some(ERef::node(id)) || self.features.standalone(&self.store, id) {
             return true;
         }
         self.selected_way().is_some_and(|w| self.store.parent_ways(id).contains(&w))
@@ -1338,6 +1502,12 @@ impl App {
         self.node_shown(id) && !self.only_reference(id)
     }
 
+    /// A shown node that can be picked, selected or snapped to, and that a
+    /// new or extended way may use: not a point on a fixed-shape line.
+    pub(super) fn node_snappable(&self, id: Id) -> bool {
+        self.node_editable(id) && !self.shape_locked(id)
+    }
+
     /// A shown way that can be picked, selected or snapped to (not drawn
     /// for reference only).
     pub(super) fn way_editable(&self, id: Id) -> bool {
@@ -1348,14 +1518,49 @@ impl App {
     /// not a read-only way, whose shape is never changed. (Selecting uses
     /// [`Self::way_editable`], so a read-only way can still be picked.)
     pub(super) fn way_snappable(&self, id: Id) -> bool {
-        self.way_editable(id) && self.read_only_why(ERef::way(id)).is_none()
+        self.way_editable(id) && self.read_only_why(ERef::way(id)).is_none() && !self.shape_fixed(id)
     }
 
-    /// Why the point or feature `r` can't be deleted, if the dataset says
-    /// so: it is read-only, or the end point of a read-only way.
-    pub(super) fn delete_read_only_why(&self, r: ERef) -> Option<&'static str> {
-        let d = self.features.dataset()?;
-        crate::dataset::read_only_why(d.as_ref(), &self.store, r).or_else(|| crate::dataset::read_only_end_why(d.as_ref(), &self.store, r))
+    /// Which ways may be given a node along with a way that shares their
+    /// edge: not one the dataset keeps the shape of. (A way hidden by the
+    /// feature filter still gets it.)
+    fn takes_nodes(&self) -> impl Fn(&crate::osm::Way) -> bool {
+        let d = self.features.dataset().cloned();
+        move |w| d.as_ref().is_none_or(|d| !d.read_only(&w.tags) && !d.fixed_shape(&w.tags) && !d.reference_only(&w.tags))
+    }
+
+    /// A new node on segment `i` of `way`, and of the ways sharing it.
+    fn insert_vertex(&mut self, way: Id, i: usize, lon: f64, lat: f64) -> Option<Id> {
+        let takes = self.takes_nodes();
+        self.store.insert_node_where(way, i, lon, lat, &takes)
+    }
+
+    /// The node is on a fixed-shape way, so it is never connected to others
+    /// (see [`crate::dataset::shape_locked_why`]).
+    fn shape_locked(&self, id: Id) -> bool {
+        self.features.dataset().is_some_and(|d| crate::dataset::shape_locked_why(d.as_ref(), &self.store, ERef::node(id)).is_some())
+    }
+
+    /// The dataset says nothing is added into this way's shape (see
+    /// [`crate::dataset::Dataset::fixed_shape`]).
+    fn shape_fixed(&self, id: Id) -> bool {
+        let Some(d) = self.features.dataset() else { return false };
+        self.store.cur.ways.get(&id).is_some_and(|w| d.fixed_shape(&w.tags))
+    }
+
+    /// Why the point or feature `r` can't be deleted, if anything: the
+    /// dataset says it is read-only or the end point of a read-only way, or
+    /// it is a relation that isn't all loaded (iD's incompleteRelation).
+    pub(super) fn delete_blocked_why(&self, r: ERef) -> Option<&'static str> {
+        let dataset = self.features.dataset().and_then(|d| {
+            crate::dataset::read_only_why(d.as_ref(), &self.store, r)
+                .or_else(|| crate::dataset::read_only_end_why(d.as_ref(), &self.store, r))
+                .or_else(|| d.delete_blocked(&self.store, r))
+        });
+        dataset.or_else(|| {
+            let partial = r.kind == Kind::Relation && self.store.cur.relations.contains_key(&r.id) && !self.store.relation_complete(r.id);
+            partial.then_some("This can't be deleted because it hasn't been fully downloaded.")
+        })
     }
 
     /// The POI pin under the pointer: pins stand above their point, so the
@@ -1407,7 +1612,7 @@ impl App {
         }
         let Some(n) = self.store.cur.nodes.get(&id) else { return false };
         // Only a standalone point: a node on a way is a vertex already.
-        if !self.store.parent_ways(id).is_empty() || !crate::osm::direction::has_direction_tags(&n.tags) || self.is_dot_point(&n.tags) {
+        if !self.features.standalone(&self.store, id) || !crate::osm::direction::has_direction_tags(&n.tags) || self.is_dot_point(&n.tags) {
             return false;
         }
         !crate::osm::direction::directions(id, &n.tags, &[]).is_empty()
@@ -1449,7 +1654,7 @@ impl App {
     /// Midpoint handle of the selected way under the pointer: (way, segment index, midpoint).
     fn midpoint_hit(&self, p: Pos2, rect: Rect) -> Option<(Id, usize, [f64; 2])> {
         let wid = self.selected_way()?;
-        if self.read_only_why(ERef::way(wid)).is_some() {
+        if self.read_only_why(ERef::way(wid)).is_some() || self.shape_fixed(wid) {
             return None;
         }
         let w = self.store.cur.ways.get(&wid)?;
@@ -1573,21 +1778,31 @@ impl App {
             if editing_allowed && !self.geometry_locked && self.mode == Mode::Browse && !on_note && !lasso && self.cam.zoom >= MIN_DRAG_ZOOM {
                 if let Some((wid, i, m)) = self.midpoint_hit(start, rect) {
                     let (lon, lat) = unproject(m);
-                    if let Some(id) = self.store.insert_node(wid, i, lon, lat) {
-                        let before = self.store.cur.nodes[&id].clone();
+                    let inserted = self.insert_vertex(wid, i, lon, lat).and_then(|id| Some((id, self.store.cur.nodes.get(&id)?.clone())));
+                    if let Some((id, before)) = inserted {
                         self.drag = Some(Drag { node: id, before, label: "Add node to way", inserted: true });
                         self.start_drag_geometry(id);
                         grabbed = true;
                     }
-                } else if let Some(id) = member
+                } else if let Some((id, before)) = member
                     .filter(|id| self.draggable(*id))
                     .or_else(|| self.pin_at(w).filter(|id| self.draggable(*id)))
                     .or_else(|| self.index.nearest_node(w, self.tol(), |id| self.draggable(id)))
+                    .and_then(|id| Some((id, self.store.cur.nodes.get(&id)?.clone())))
                 {
-                    let before = self.store.cur.nodes[&id].clone();
                     self.drag = Some(Drag { node: id, before, label: "Move node", inserted: false });
                     self.start_drag_geometry(id);
                     grabbed = true;
+                }
+            }
+            // A point the dataset won't let move says why, instead of just
+            // panning the map.
+            if !grabbed && !lasso && editing_allowed && self.mode == Mode::Browse && self.cam.zoom >= MIN_DRAG_ZOOM {
+                if let Some(d) = self.features.dataset() {
+                    let why = self.index.nearest_node(w, self.tol(), |id| self.node_shown(id) && d.drag_blocked(&self.store, id).is_some());
+                    if let Some(why) = why.and_then(|id| d.drag_blocked(&self.store, id)) {
+                        self.status = why.into();
+                    }
                 }
             }
             self.panning = !grabbed && !lasso;
@@ -1608,11 +1823,7 @@ impl App {
                         Some(DragTarget::Way { at, .. }) => *at,
                         None => w,
                     };
-                    let (lon, lat) = unproject(at);
-                    let mut n = self.store.cur.nodes[&node].clone();
-                    n.lon = lon;
-                    n.lat = lat;
-                    self.store.set_live(Entity::Node(n));
+                    self.move_dragged(node, at);
                 }
             } else if self.panning {
                 self.cam.pan_points(resp.drag_delta());
@@ -1649,10 +1860,10 @@ impl App {
         }
 
         if resp.double_clicked() && editing_allowed && self.mode == Mode::Browse {
-            if let (Some(w), Some(wid)) = (self.pointer_world, self.selected_way().filter(|w| self.read_only_why(ERef::way(*w)).is_none())) {
+            if let (Some(w), Some(wid)) = (self.pointer_world, self.selected_way().filter(|w| self.read_only_why(ERef::way(*w)).is_none() && !self.shape_fixed(*w))) {
                 if let Some(Hit::Segment(hw, i, q)) = self.index.nearest_segment(&self.store, w, self.tol(), |x| x == wid) {
                     let (lon, lat) = unproject(q);
-                    if let Some(id) = self.store.insert_node(hw, i as usize, lon, lat) {
+                    if let Some(id) = self.insert_vertex(hw, i as usize, lon, lat) {
                         self.selected = Some(ERef::node(id));
                         self.status = "Added a node to the way".into();
                     }
@@ -1743,6 +1954,80 @@ impl App {
         }
     }
 
+    /// Selects what was picked from a list (search results, issues, the
+    /// changes to review). A feature hidden by Map features can't stay
+    /// selected, so the status line says which group to turn on instead.
+    fn select_listed(&mut self, mut refs: Vec<ERef>) {
+        let all = refs.len();
+        let (mut off, mut far, mut group) = (false, false, None);
+        refs.retain(|r| {
+            let shown = r.id < 0 || self.ref_shown(*r);
+            if !shown {
+                if self.hidden_by_zoom_alone(*r) {
+                    far = true;
+                } else {
+                    off = true;
+                    group = group.or_else(|| self.hiding_group(*r));
+                }
+            }
+            shown
+        });
+        if off {
+            let what = if all == 1 { "This feature is hidden" } else { "Some of these are hidden" };
+            self.status = format!("{what}: turn on {} in Map features", group.unwrap_or("its group"));
+        } else if far {
+            self.status = if all == 1 {
+                "This feature isn't drawn this far out: zoom in to select it".into()
+            } else {
+                "Some of these aren't drawn this far out: zoom in to select them".into()
+            };
+        }
+        self.set_selection(refs);
+    }
+
+    /// Is this a small point that only the zoom keeps off the map, with its
+    /// group on?
+    fn hidden_by_zoom_alone(&self, r: ERef) -> bool {
+        r.kind == crate::osm::Kind::Node
+            && self.cam.zoom < APT_MIN_ZOOM
+            && self.features.standalone(&self.store, r.id)
+            && self.store.cur.nodes.get(&r.id).is_some_and(|n| self.is_dot_point(&n.tags) && self.features.point_shown(&n.tags))
+    }
+
+    /// The name of the OSM group that hides this feature. None for a
+    /// plugin's data, whose groups only the plugin can tell apart.
+    fn hiding_group(&self, r: ERef) -> Option<&'static str> {
+        if self.features.dataset().is_some() {
+            return None;
+        }
+        let key = match r.kind {
+            crate::osm::Kind::Node => {
+                if self.features.standalone(&self.store, r.id) {
+                    "points"
+                } else {
+                    let way = *self.store.parent_ways(r.id).first()?;
+                    return self.hiding_group(ERef::way(way));
+                }
+            }
+            crate::osm::Kind::Way => {
+                let w = self.store.cur.ways.get(&r.id)?;
+                // An untagged outline is hidden with its area, so it is in
+                // the area's group.
+                let area = self.geo.hidden_ways.contains(&r.id).then(|| {
+                    self.store.cur.relations.values().find(|rel| {
+                        rel.members.iter().any(|m| m.kind == crate::osm::Kind::Way && m.id == r.id) && !self.features.way_shown(rel.id, &rel.tags, true)
+                    })
+                });
+                match area.flatten() {
+                    Some(rel) => crate::features::osm_group(&rel.tags, true),
+                    None => crate::features::osm_group(&w.tags, w.is_closed()),
+                }
+            }
+            crate::osm::Kind::Relation => return None,
+        };
+        crate::features::OSM.iter().find(|g| g.key == key && !self.features.is_on(key)).map(|g| g.label)
+    }
+
     /// A click on empty map closes what a map click opened, as iD
     /// does: a plugin's details (folding the panel if they opened it)
     /// and a suggestion's thread. The selection is dropped by the caller.
@@ -1794,14 +2079,15 @@ impl App {
                 // Shift snaps a right angle to the previous segment (node and way snaps win).
                 let w = self.right_angle_snap(w, shift).map_or(w, |(p, _)| p);
                 let target = if let Some(id) = self.index.nearest_node(w, tol, |id| {
-                    self.node_editable(id) || way.is_some_and(|wy| self.store.parent_ways(id).contains(&wy))
+                    self.node_snappable(id) && line_may_use(&self.presets, &self.store, id)
+                        || way.is_some_and(|wy| self.store.parent_ways(id).contains(&wy))
                 }) {
                     id
                 } else if let Some(Hit::Segment(hw, i, q)) =
                     self.index.nearest_segment(&self.store, w, tol, |x| Some(x) != way && self.way_snappable(x))
                 {
                     let (lon, lat) = unproject(q);
-                    match self.store.insert_node(hw, i as usize, lon, lat) {
+                    match self.insert_vertex(hw, i as usize, lon, lat) {
                         Some(id) => id,
                         None => return,
                     }
@@ -1978,7 +2264,7 @@ impl App {
         self.cancel_drag();
         match self.original.take() {
             Some(real) => {
-                self.store = real;
+                self.swap_store(real);
                 self.status = "Showing your edits".into();
             }
             None => {
@@ -1988,21 +2274,20 @@ impl App {
                 }
                 let mut view = crate::osm::store::Store::new();
                 view.merge_loaded(self.store.base.clone());
-                self.original = Some(std::mem::replace(&mut self.store, view));
+                self.original = Some(self.swap_store(view));
                 self.mode = Mode::Browse;
                 self.menu = None;
                 self.status = "Showing the map before your edits: press ` or Original again to go back".into();
             }
         }
         self.drag = None;
-        // A worker's build is of the other store, whose revisions can match this one's.
+        // A worker's build is of the other store.
         self.build_job = None;
         // So is the pointer index; and tiles held for the build go in now.
         self.index = SpatialIndex::default();
         for (tile, g, ms) in std::mem::take(&mut self.held_tiles) {
             self.merge_tile(tile, g, ms);
         }
-        self.store.revision = self.store.revision.wrapping_add(1);
         self.segs_rev = u64::MAX;
         if self.selected.is_some_and(|r| self.store.cur.get(r).is_none()) {
             self.deselect();
@@ -2010,10 +2295,30 @@ impl App {
         self.index.rebuild(&self.store);
     }
 
+    /// Shows `store` in place of the one shown, which is returned. Its
+    /// revision goes past both, so no cache takes one's data for the other's.
+    fn swap_store(&mut self, mut store: Store) -> Store {
+        store.revision = store.revision.max(self.store.revision) + 1;
+        std::mem::replace(&mut self.store, store)
+    }
+
     /// Keeps draw mode and the selection in step after undo or redo: the
     /// line being drawn continues from its new last node, or drawing stops
     /// if the line or start node is gone.
     pub fn after_history(&mut self) {
+        self.redraw_from();
+        if let Some(r) = self.selected {
+            if self.store.cur.get(r).is_none() {
+                self.deselect();
+            }
+        }
+        self.drop_settled_conflicts();
+        self.index.rebuild(&self.store);
+    }
+
+    /// Keeps draw mode in step with the map, after `after_history` or after a
+    /// merge or a decision on a conflict.
+    fn redraw_from(&mut self) {
         if let Mode::DrawLine { way, last, area } = self.mode {
             self.mode = match way {
                 Some(wid) => match self.store.cur.ways.get(&wid) {
@@ -2024,12 +2329,6 @@ impl App {
                 None => Mode::Browse,
             };
         }
-        if let Some(r) = self.selected {
-            if self.store.cur.get(r).is_none() {
-                self.deselect();
-            }
-        }
-        self.index.rebuild(&self.store);
     }
 
     /// The named areas, pins and vertex icons for the current data.
@@ -2057,7 +2356,9 @@ impl App {
             if n.id < 0 || edited.contains(&n.id) {
                 presets.match_tags(&n.tags, geom)
             } else {
-                *cache.2.entry((n.id, n.version, geom == Geom::Point)).or_insert_with(|| presets.match_tags(&n.tags, geom))
+                // The number of tags too: a later load can add some without a
+                // new version (it never changes or takes any).
+                *cache.2.entry((n.id, n.version, n.tags.len(), geom == Geom::Point)).or_insert_with(|| presets.match_tags(&n.tags, geom))
             }
         };
         for (id, point) in scan.tagged {
@@ -2090,7 +2391,16 @@ impl App {
     fn update_drag_target(&mut self, node: Id, w: [f64; 2], alt: bool) {
         let tol = self.tol();
         let parents = self.store.parent_ways(node).to_vec();
-        let near = self.index.nearest_node(w, tol, |id| id != node && self.node_editable(id) && self.read_only_why(ERef::node(id)).is_none());
+        // A point of its own may be dropped on anything; a vertex only on
+        // what a line may use.
+        let vertex = !parents.is_empty();
+        let near = self.index.nearest_node(w, tol, |id| {
+            id != node
+                && self.node_editable(id)
+                && self.read_only_why(ERef::node(id)).is_none()
+                && !self.shape_locked(id)
+                && (!vertex || line_may_use(&self.presets, &self.store, id))
+        });
         let seg = || match self.index.nearest_segment(&self.store, w, tol, |x| self.way_snappable(x) && !parents.contains(&x)) {
             Some(Hit::Segment(way, i, q)) => Some((way, i, q)),
             _ => None,
@@ -2116,6 +2426,25 @@ impl App {
     /// step; with no move it is a step of its own. A
     /// target that can't connect leaves the node moved, with the reason.
     fn drop_node_on_target(&mut self, node: Id, target: DragTarget, after_move: bool) {
+        // The dataset may deal with a drop on a way itself (see
+        // `Dataset::dropped_on`): the node stays where it is, unconnected.
+        let onto: Vec<Id> = match &target {
+            DragTarget::Way { way, .. } => vec![*way],
+            DragTarget::Node { id, .. } => self.store.parent_ways(*id).to_vec(),
+        };
+        if let Some(d) = self.features.dataset().cloned() {
+            let steps = self.store.undo.len();
+            if d.dropped_on(&mut self.store, node, &onto) {
+                if after_move && self.store.undo.len() > steps {
+                    self.store.merge_last_two("Move node");
+                }
+                return;
+            }
+        }
+        // A point with a fixed-shape line on it is never joined to others.
+        if self.shape_locked(node) {
+            return;
+        }
         match target {
             DragTarget::Node { id, blocked: None } => match self.store.connect(&[node, id]) {
                 Ok(_) => {
@@ -2129,7 +2458,8 @@ impl App {
             DragTarget::Node { blocked: Some(why), .. } => self.status = why,
             DragTarget::Way { way, seg, at } => {
                 let (lon, lat) = unproject(at);
-                if self.store.add_node_to_way(way, seg as usize, node, lon, lat) {
+                let takes = self.takes_nodes();
+                if self.store.add_node_to_way_where(way, seg as usize, node, lon, lat, &takes) {
                     if after_move {
                         self.store.merge_last_two("Add node to way");
                     }
@@ -2157,9 +2487,18 @@ impl App {
         };
         self.geo = Arc::new(style::build_scoped(&self.store, origin, &self.features, &scope));
         self.geo_gen += 1;
+        // The map was just built from all the data, so it has what was added.
+        self.clear_added();
         self.live_geo = Some(Arc::new(style::build_scoped(&self.store, origin, &self.features, &style::Scope { live: true, ..scope.clone() })));
         self.drag_scope = Some(scope);
         self.segs_rev = self.store.revision;
+    }
+
+    /// Shows the dragged `node` at `at`, with no edit yet.
+    fn move_dragged(&mut self, node: Id, at: [f64; 2]) {
+        let Some(mut n) = self.store.cur.nodes.get(&node).cloned() else { return };
+        (n.lon, n.lat) = unproject(at);
+        self.store.set_live(Entity::Node(n));
     }
 
     /// Puts a node being dragged back where it was, with no edit.
@@ -2178,6 +2517,10 @@ impl App {
     /// were dropped, or back where they started after a cancel).
     pub(super) fn end_scoped_geometry(&mut self) {
         let Some(scope) = self.drag_scope.take() else { return };
+        // The moved ways come from the live copy now, not the added one.
+        self.added.ways.retain(|w| !scope.ways.contains(w));
+        self.added.nodes.retain(|n| !scope.nodes.contains(n));
+        self.refresh_added();
         self.live_geo = self.origin.map(|origin| Arc::new(style::build_scoped(&self.store, origin, &self.features, &style::Scope { live: true, ..scope })));
         self.segs_rev = u64::MAX;
     }
@@ -2195,6 +2538,7 @@ impl App {
                     self.selected = Some(ERef::way(wid));
                     self.inspector.reset();
                     self.pane = Pane::Start;
+                    self.open_panel_for_new();
                     self.status = if closed { "Area finished: choose what it is" } else { "Line finished: choose what it is" }.into();
                 }
                 None => {
@@ -2218,7 +2562,7 @@ impl App {
     pub(super) fn split_ways(&self, id: Id) -> Vec<Id> {
         let mut ways = self.store.split_candidates(id, None);
         if let Some(d) = self.features.dataset() {
-            ways.retain(|w| self.store.cur.ways.get(w).is_none_or(|w| !d.read_only(&w.tags)));
+            ways.retain(|w| self.store.cur.ways.get(w).is_none_or(|w| !d.read_only(&w.tags) && !d.fixed_shape(&w.tags)));
         }
         ways
     }
@@ -2248,7 +2592,8 @@ impl App {
     fn circularize_selected(&mut self) {
         let wids = self.selected_ways();
         if !wids.is_empty() {
-            self.status = match self.store.circularize_ways(&wids, 20.0) {
+            let takes = self.takes_nodes();
+            self.status = match self.store.circularize_ways_where(&wids, 20.0, &takes) {
                 Ok(()) => "Made circular (junctions kept on the circle)".into(),
                 Err(e) => format!("Circularize: {e}"),
             };
@@ -2270,11 +2615,51 @@ impl App {
         self.pointer_world.map(unproject).map(|(lon, lat)| format!("{lat:.6}, {lon:.6}"))
     }
 
+    /// Esc, unless it only takes the keys out of a text box. egui drops the
+    /// box's focus before the frame's code runs, so `wants_keyboard_input`
+    /// alone is already false for that press.
+    fn esc_pressed(&self, ctx: &egui::Context) -> bool {
+        !self.typing && ctx.input(|i| i.key_pressed(Key::Escape))
+    }
+
+    /// Undo and redo. A text box keeps them for its own text; a button or a
+    /// tick box with the focus doesn't, so a wrong × can still be undone.
+    fn history_keys(&mut self, ctx: &egui::Context, history: bool) {
+        if ctx.memory(|m| m.focused()).is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some()) {
+            return;
+        }
+        let redo = ctx.input_mut(|i| {
+            i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z))
+                || i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Y))
+        });
+        let undo = ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Z)));
+        if history && (redo || undo) {
+            // A node drag in progress is put back first: its live position
+            // has no history entry, so it would stay with nothing to undo it.
+            self.cancel_drag();
+        }
+        if history && redo {
+            // A move in progress ends first, so its preview can't replay over history.
+            self.finish_move(false);
+            if let Some(l) = self.store.redo() {
+                self.status = format!("Redid: {l}");
+            }
+            self.after_history();
+        } else if history && undo {
+            // A move in progress ends first, so its preview can't replay over history.
+            self.finish_move(false);
+            if let Some(l) = self.store.undo() {
+                self.status = format!("Undid: {l}");
+            }
+            self.after_history();
+        }
+    }
+
     fn handle_keys(&mut self, ctx: &egui::Context, editing: bool, history: bool) {
         // While moving, only Esc (cancel) and Enter (place) do anything, so
         // no other edit can act on the half-moved feature.
         if self.mode == Mode::Move {
-            let (esc, enter) = ctx.input(|i| (i.key_pressed(Key::Escape), i.key_pressed(Key::Enter)));
+            let (esc, enter) = (self.esc_pressed(ctx), ctx.input(|i| i.key_pressed(Key::Enter)));
             if esc || enter {
                 self.finish_move(enter);
             }
@@ -2287,6 +2672,7 @@ impl App {
         if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::F))) {
             self.focus_search = true;
         }
+        self.history_keys(ctx, history);
         if ctx.wants_keyboard_input() {
             return;
         }
@@ -2322,31 +2708,6 @@ impl App {
         }
         self.map_keys(ctx, editing);
         self.info_keys(ctx);
-        let redo = ctx.input_mut(|i| {
-            i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z))
-                || i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Y))
-        });
-        let undo = ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::Z)));
-        if history && (redo || undo) {
-            // A node drag in progress is put back first: its live position
-            // has no history entry, so it would stay with nothing to undo it.
-            self.cancel_drag();
-        }
-        if history && redo {
-            // A move in progress ends first, so its preview can't replay over history.
-            self.finish_move(false);
-            if let Some(l) = self.store.redo() {
-                self.status = format!("Redid: {l}");
-            }
-            self.after_history();
-        } else if history && undo {
-            // A move in progress ends first, so its preview can't replay over history.
-            self.finish_move(false);
-            if let Some(l) = self.store.undo() {
-                self.status = format!("Undid: {l}");
-            }
-            self.after_history();
-        }
         let plain = |k: Key| ctx.input(|i| i.modifiers.is_none() && i.key_pressed(k));
         if !ctx.wants_keyboard_input() && plain(Key::Backtick) && !self.uploading {
             self.toggle_original();
@@ -2374,10 +2735,10 @@ impl App {
             }
             self.more_op_keys(ctx);
         }
-        let (del, esc, enter, k1, k2) = ctx.input(|i| {
+        let esc = self.esc_pressed(ctx);
+        let (del, enter, k1, k2) = ctx.input(|i| {
             (
                 i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace),
-                i.key_pressed(Key::Escape),
                 i.key_pressed(Key::Enter),
                 i.modifiers.is_none() && i.key_pressed(Key::Num1),
                 i.modifiers.is_none() && i.key_pressed(Key::Num2),
@@ -2514,7 +2875,7 @@ impl App {
     fn geom_of(&self, e: &Entity) -> crate::presets::Geom {
         use crate::presets::Geom;
         match e {
-            Entity::Node(n) if self.store.parent_ways(n.id).is_empty() => Geom::Point,
+            Entity::Node(n) if self.features.standalone(&self.store, n.id) => Geom::Point,
             Entity::Node(_) => Geom::Vertex,
             Entity::Way(w) if w.is_closed() && (w.tags.is_empty() || style::is_area(&w.tags)) => Geom::Area,
             Entity::Way(_) => Geom::Line,
@@ -2536,10 +2897,6 @@ impl App {
                 close = ui.button("×").on_hover_text("Close (Esc)").clicked();
             });
         });
-        if close {
-            self.deselect();
-            return;
-        }
         ui.separator();
         let ver = if r.id < 0 { "not saved yet".to_string() } else { format!("v{}", e.version()) };
         ui.small(format!("{} {}  ·  {ver}", r.kind.as_str(), r.id));
@@ -2563,30 +2920,39 @@ impl App {
             }
         }
         let geom = self.geom_of(&e);
-        if let Some(u) = self.deprecated.upgrade(e.tags(), &self.presets, geom) {
-            let mut apply = false;
-            egui::Frame::new()
-                .fill(Color32::from_rgb(255, 243, 214))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(230, 170, 60)))
-                .corner_radius(4.0)
-                .inner_margin(8.0)
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    let title = if u.only_adds { "Incomplete tags" } else { "Outdated tags" };
-                    ui.label(egui::RichText::new(title).strong().color(Color32::from_rgb(120, 70, 0)));
-                    for line in crate::upgrade::describe(e.tags(), &u.tags) {
-                        ui.label(egui::RichText::new(line).monospace().small().color(Color32::from_gray(40)));
-                    }
-                    apply = ui.add_enabled(self.can_edit(), egui::Button::new("Upgrade the tags")).clicked();
-                });
-            if apply {
-                self.store.set_tags(r, u.tags.clone());
-                self.status = format!("Upgraded the tags on {r}");
-            }
-            ui.add_space(4.0);
-        }
         let read_only = self.read_only_why(r).is_some();
         let can_edit = self.can_edit() && !read_only;
+        let checks = self.dataset().is_none_or(|d| d.outdated_tags());
+        // The banner comes and goes with what is typed: `steady` keeps that
+        // from moving the ids of the inspector's boxes under it.
+        if let Some(u) = offered_upgrade(&self.deprecated, &self.presets, e.tags(), geom, checks) {
+            crate::editor::steady(ui, "upgrade", |ui| {
+                let mut apply = false;
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(255, 243, 214))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(230, 170, 60)))
+                    .corner_radius(4.0)
+                    .inner_margin(8.0)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let title = if u.only_adds { "Incomplete tags" } else { "Outdated tags" };
+                        ui.label(egui::RichText::new(title).strong().color(Color32::from_rgb(120, 70, 0)));
+                        for line in crate::upgrade::describe(e.tags(), &u.tags) {
+                            ui.label(egui::RichText::new(line).monospace().small().color(Color32::from_gray(40)));
+                        }
+                        apply = ui.add_enabled(can_edit, egui::Button::new("Upgrade the tags")).clicked();
+                    });
+                if apply {
+                    self.store.set_tags(r, u.tags.clone());
+                    self.status = format!("Upgraded the tags on {r}");
+                }
+                ui.add_space(4.0);
+            });
+        }
+        // As it is now: the fields must not start from the tags the upgrade
+        // has just replaced.
+        let Some(e) = self.store.cur.get(r) else { return };
+        let geom = self.geom_of(&e);
         self.with_plugins(|p, app| p.inspector_prepare(app, ui.ctx(), r, false));
         self.inspector.outer_of = (r.kind == Kind::Way && !crate::style::has_interesting_tags(e.tags()))
             .then(|| {
@@ -2630,6 +2996,9 @@ impl App {
         if std::mem::take(&mut self.inspector.reverse_requested) {
             self.run_op(menu_ui::Op::Reverse, r);
         }
+        // Again as it is now: what follows must not save an old copy over
+        // the change just made.
+        let Some(e) = self.store.cur.get(r) else { return };
         if r.kind == Kind::Node && self.is_junction(r.id) {
             self.turns_ui(ui, r.id);
         }
@@ -2647,13 +3016,35 @@ impl App {
             if closed && ui.add_enabled(self.geometry_editable() && !read_only, egui::Button::new("Circularize (O)")).clicked() {
                 self.circularize_selected();
             }
-            if ui.add_enabled(self.geometry_editable() && self.delete_read_only_why(r).is_none(), egui::Button::new("Delete")).clicked() && self.delete_read_only_why(r).is_none() && !self.ask_delete(&[r], false) {
+            let why = self.delete_blocked_why(r);
+            let mut delete = ui.add_enabled(self.geometry_editable() && why.is_none(), egui::Button::new("Delete"));
+            if let Some(why) = why {
+                delete = delete.on_disabled_hover_text(why);
+            }
+            if delete.clicked() && why.is_none() && !self.ask_delete(&[r], false) {
                 self.store.delete(r);
                 self.stack_after_delete(r);
                 self.deselect();
                 self.status = format!("Deleted {r}");
             }
         });
+        // Only now: a box left by the click on × has to be applied first.
+        if close {
+            self.deselect();
+        }
+    }
+
+    /// Moves the origin to the view if it is far from it, and says so: the
+    /// map must then be built again before it is drawn. Not during a drag or
+    /// Move, whose two maps share the old one.
+    fn move_origin(&mut self) -> bool {
+        let far = self.origin.is_some_and(|o| needs_new_origin(o, self.cam.center, self.cam.zoom));
+        if !far || self.drag_scope.is_some() {
+            return false;
+        }
+        self.origin = Some(self.cam.center);
+        self.redraw_roads();
+        true
     }
 
     /// Rebuilds the map geometry, e.g. after the road colouring changed.
@@ -2668,7 +3059,7 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         // Move, press, release on separate frames, as a mouse does.
         // Waits a few frames for the side panel to open, and aims at where
         // the point is now.
@@ -2683,11 +3074,25 @@ impl eframe::App for App {
             self.fake_right_click = (step < 6).then_some((w, step + 1));
             println!("FAKE right-click step {step}");
         }
+        self.hold_taps(ctx, raw);
+    }
+
+    /// Brisk is closing: the window's button, or Quit (Cmd-Q), which runs
+    /// no frame first, so whatever must be done on the way out is done here.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.write_kept(true);
+        let ctx = self.ctx.clone();
+        self.save_session(&ctx, true);
+        self.finish_sending(Instant::now() + std::time::Duration::from_secs(20));
+        // Last, as a plugin may wait for work in hand: the rest is safe by
+        // now if Brisk is killed meanwhile.
+        self.with_plugins(|p, app| p.quitting(app));
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let t0 = Instant::now();
         let media_start = crate::pacing::media_now();
+        self.wake_for_held(ctx);
         // The refresh this frame is for, read now: the display link runs on
         // its own thread and may store the next tick's stamp before update
         // ends.
@@ -2698,9 +3103,6 @@ impl eframe::App for App {
         self.frame_steps.clear();
         self.with_plugins_timed("p-frame", |p, app| p.frame(app, ctx));
         self.save_session(ctx, false);
-        if ctx.input(|i| i.viewport().close_requested()) {
-            self.save_session(ctx, true);
-        }
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32() * 1000.0;
         self.last_frame = now;
@@ -2714,6 +3116,9 @@ impl eframe::App for App {
 
         let t = Instant::now();
         self.poll_messages();
+        if crate::render::take_cut_short() {
+            self.status = "Too much is loaded to draw it all: some of the map is left out".into();
+        }
         self.updates.tick(ctx);
         self.frame_steps.push(("poll", ms_since(t)));
 
@@ -2749,24 +3154,38 @@ impl eframe::App for App {
                 self.segs_rev = job.rev;
                 // The full map has the moved ways again: the live copy is done.
                 self.live_geo = None;
+                // What a build started before it was added doesn't have yet stays drawn.
+                if job.rev == self.store.revision {
+                    self.clear_added();
+                } else {
+                    self.refresh_added();
+                }
                 // Data that came in meanwhile (the last tiles) builds on a worker too.
                 self.build_again = job.rev != self.store.revision;
                 self.build_ms = ms;
                 self.frame_steps.push(("apply", ms_since(t)));
             }
         }
+        // An edit (or undo) moves what was added: draw it as it is now.
+        if (!self.added.ways.is_empty() || !self.added.nodes.is_empty()) && self.added_history != (self.store.undo.len(), self.store.redo.len()) {
+            self.refresh_added();
+        }
+        // A new origin makes what is built wrong, so it is built here and
+        // now, not held back or left to a worker.
+        let moved = self.move_origin();
         // Rebuild GPU geometry when the data changed.
         if let Some(origin) = self.origin {
             if self.segs_rev != self.store.revision && self.drag_scope.is_some() {
                 let scope = style::Scope { live: true, ..self.drag_scope.clone().unwrap() };
                 self.live_geo = Some(Arc::new(style::build_scoped(&self.store, origin, &self.features, &scope)));
                 self.segs_rev = self.store.revision;
-            } else if self.segs_rev != self.store.revision && self.batch_loads() {
+            } else if self.segs_rev != self.store.revision && !moved && self.batch_loads() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(250));
-            } else if self.segs_rev != self.store.revision && (self.batch_loads() || self.build_job.is_some()) {
+            } else if self.segs_rev != self.store.revision && !moved && (self.batch_loads() || self.build_job.is_some()) {
                 // A worker's build wakes the UI when it's done.
                 ctx.request_repaint_after(std::time::Duration::from_millis(250));
             } else if self.segs_rev != self.store.revision
+                && !moved
                 && (self.bench.is_none() || bench_travel())
                 && (self.build_again
                     || self.loaded.values().any(|s| *s == TileLoad::Loading)
@@ -2832,6 +3251,7 @@ impl eframe::App for App {
                 self.built_history = (self.store.undo.len(), self.store.redo.len());
                 // The full map has the moved ways again: the live copy is done.
                 self.live_geo = None;
+                self.clear_added();
                 self.build_ms = ms_since(b0);
                 self.frame_steps.push(("rebuild", self.build_ms));
                 self.segs_rev = self.store.revision;
@@ -2855,9 +3275,10 @@ impl eframe::App for App {
 
         if let Some((refs, search)) = self.pending_select.clone() {
             if refs.iter().all(|r| self.store.cur.get(*r).is_some()) {
-                self.set_selection(refs);
+                self.select_listed(refs);
                 if let Some(q) = search {
                     self.inspector.open_picker(&q);
+                    self.open_panel_for_new();
                 }
                 self.pending_select = None;
             }
@@ -2968,7 +3389,7 @@ impl eframe::App for App {
                     };
                     painter.add(egui_wgpu::Callback::new_paint_callback(
                         rect,
-                        MapCallback { uniforms, geometry: Some((self.geo_gen, self.geo.clone())), live: self.live_geo.clone() },
+                        MapCallback { uniforms, geometry: Some((self.geo_gen, self.geo.clone())), added: self.added_geo.clone(), live: self.live_geo.clone() },
                     ));
                 }
                 // Street-level photos go under the pins and labels, as in iD.
@@ -3074,6 +3495,7 @@ impl eframe::App for App {
         }
         self.step_bench(ctx, stamp, cpu, media_start, prev_frame_ms);
         self.screenshot_step(ctx, loading);
+        self.typing = ctx.wants_keyboard_input();
     }
 }
 
@@ -3121,6 +3543,25 @@ fn haversine(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
 /// along: what was at the old left edge is now at the new one.
 fn panel_push_center(cam: &crate::geo::Camera, old: egui::Rect, d: f32) -> [f64; 2] {
     cam.to_world(old.center() - egui::vec2(d / 2.0, 0.0), old)
+}
+
+/// The tag upgrade to offer on a feature; none where the data's rules say
+/// the check doesn't apply.
+fn offered_upgrade(
+    deprecated: &crate::upgrade::Deprecated,
+    presets: &crate::presets::Presets,
+    tags: &crate::osm::Tags,
+    geom: crate::presets::Geom,
+    checks: bool,
+) -> Option<crate::upgrade::Upgrade> {
+    checks.then(|| deprecated.upgrade(tags, presets, geom)).flatten()
+}
+
+/// Whether a drawn line, or a dragged vertex, may use node `id` (iD's
+/// allowsVertex): one already on a way, or a point that can be a vertex.
+/// A cafe or a shop beside the road is left alone.
+fn line_may_use(presets: &crate::presets::Presets, store: &Store, id: Id) -> bool {
+    !store.parent_ways(id).is_empty() || store.cur.nodes.get(&id).is_some_and(|n| presets.allows_vertex(&n.tags))
 }
 
 #[cfg(test)]
@@ -3187,5 +3628,404 @@ mod retry_tests {
         assert_eq!(retry_delay("HTTP 400: bad bbox", 1), None);
         assert_eq!(retry_delay("The server sent something that isn't JSON", 1), None);
         assert_eq!(retry_delay("No live server is set up in ~/.config/brisk/servers.json", 1), None);
+    }
+}
+
+/// An app with no window, for tests of what the window does. It contacts no
+/// server and keeps nothing (as for a screenshot run).
+#[cfg(test)]
+pub(super) fn test_app() -> App {
+    let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+    App::new(&cc, Options { start: (-0.1, 51.5, 19.0), shot: Some("unused.png".into()), ..Default::default() })
+}
+
+#[cfg(test)]
+mod delete_during_drag_tests {
+    use super::*;
+
+    #[test]
+    fn deleting_the_road_being_dragged_ends_the_drag_first() {
+        for multi in [false, true] {
+            let mut app = test_app();
+            let a = app.store.add_node(-0.1, 51.5, Tags::new());
+            let b = app.store.add_node(-0.0999, 51.5, Tags::new());
+            let way = app.store.start_way(a, b);
+            app.origin = Some(app.cam.center);
+            let before = app.store.cur.nodes[&a].clone();
+            app.drag = Some(Drag { node: a, before, label: "Move node", inserted: false });
+            app.start_drag_geometry(a);
+            app.move_dragged(a, app.cam.center);
+            if multi {
+                app.multi = vec![ERef::way(way)];
+                app.delete_multi();
+            } else {
+                app.run_op(menu_ui::Op::Delete, ERef::way(way));
+            }
+            assert!(app.drag.is_none() && app.drag_scope.is_none());
+            assert!(!app.store.cur.ways.contains_key(&way));
+            // A node that has gone is left gone.
+            app.move_dragged(a, app.cam.center);
+            assert!(!app.store.cur.nodes.contains_key(&a));
+        }
+    }
+}
+
+#[cfg(test)]
+mod live_confirm_tests {
+    #[test]
+    fn a_new_server_asks_again_before_saving_to_it() {
+        let mut app = super::test_app();
+        app.confirm_live = true;
+        app.reset_data();
+        assert!(!app.confirm_live);
+    }
+}
+
+#[cfg(test)]
+mod load_count_tests {
+    use super::*;
+
+    #[test]
+    fn a_zoomed_out_view_is_counted_without_being_listed() {
+        let mut app = test_app();
+        let view = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 800.0));
+        app.cam = Camera::new(0.0, 0.0, 2.0);
+        assert!(app.visible_load_tile_count(view) > 1_000_000_000);
+        app.cam = Camera::new(-0.1, 51.5, 17.0);
+        assert_eq!(app.visible_load_tile_count(view), app.visible_load_tiles(view).len() as u64);
+    }
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+
+    #[test]
+    fn the_origin_follows_the_view_only_far_away_and_zoomed_in() {
+        let london = project(-0.1, 51.5);
+        let sydney = project(151.2, -33.9);
+        assert!(needs_new_origin(london, sydney, 20.0));
+        assert!(!needs_new_origin(london, [london[0] + 5_000.0, london[1]], 20.0));
+        assert!(!needs_new_origin(london, sydney, 10.0));
+    }
+
+    #[test]
+    fn a_far_jump_moves_the_origin_once_and_drops_the_built_map() {
+        let mut app = test_app();
+        app.origin = Some(app.cam.center);
+        app.segs_rev = app.store.revision;
+        app.cam = Camera::new(151.2, -33.9, 20.0);
+        assert!(app.move_origin());
+        assert_eq!(app.origin, Some(app.cam.center));
+        assert_ne!(app.segs_rev, app.store.revision);
+        assert!(!app.move_origin());
+    }
+}
+
+#[cfg(test)]
+mod inspector_fix_tests {
+    use super::offered_upgrade;
+
+    #[test]
+    fn no_upgrade_is_offered_where_the_check_does_not_apply() {
+        let tags: crate::osm::Tags = [("amenity".to_string(), "swimming_pool".to_string())].into_iter().collect();
+        let (deprecated, presets) = (crate::upgrade::Deprecated::load(), crate::presets::Presets::load());
+        let offer = |checks| offered_upgrade(&deprecated, &presets, &tags, crate::presets::Geom::Point, checks);
+        assert!(offer(true).is_some());
+        assert!(offer(false).is_none());
+    }
+}
+
+#[cfg(test)]
+mod layers_tests {
+    use super::*;
+    use crate::osm::{Graph, Node, Way};
+
+    #[test]
+    fn the_first_esc_from_a_text_box_keeps_the_selection() {
+        let mut app = test_app();
+        let node = app.store.add_node(-0.1, 51.5, Tags::new());
+        app.selected = Some(ERef::node(node));
+        let ctx = egui::Context::default();
+        let mut text = String::new();
+        let mut frame = |app: &mut App, focus: bool, esc: bool| {
+            let events = esc
+                .then_some(egui::Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE })
+                .into_iter()
+                .collect();
+            let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let r = ui.text_edit_singleline(&mut text);
+                    if focus {
+                        r.request_focus();
+                    }
+                });
+                app.handle_keys(ctx, true, true);
+                app.typing = ctx.wants_keyboard_input();
+            });
+        };
+        frame(&mut app, true, false);
+        assert!(app.typing);
+        frame(&mut app, false, true);
+        assert_eq!(app.selected, Some(ERef::node(node)));
+        frame(&mut app, false, false);
+        frame(&mut app, false, true);
+        assert_eq!(app.selected, None);
+    }
+
+    /// A data source whose points are all small ones, shown with its one group.
+    struct Dots;
+
+    impl crate::dataset::Dataset for Dots {
+        fn name(&self) -> &'static str {
+            "dots"
+        }
+        fn presets(&self, _osm: &crate::presets::Presets) -> crate::presets::Presets {
+            unimplemented!()
+        }
+        fn groups(&self) -> &'static [crate::features::Group] {
+            &[crate::features::Group { key: "dots", label: "Dots", parent: None, on_by_default: true }]
+        }
+        fn way_shown(&self, _f: &crate::features::Filter, _id: i64, _tags: &Tags, _closed: bool) -> bool {
+            true
+        }
+        fn point_shown(&self, f: &crate::features::Filter, _tags: &Tags) -> bool {
+            f.is_on("dots")
+        }
+        fn features_help(&self) -> &'static str {
+            ""
+        }
+        fn dot_point(&self, _tags: &Tags) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_point_hidden_by_the_zoom_alone_names_no_group() {
+        let mut app = test_app();
+        app.features.set_dataset(Some(std::sync::Arc::new(Dots)));
+        let mut g = Graph::default();
+        g.put(Entity::Node(Node { id: 1, version: 1, lon: -0.1, lat: 51.5, tags: Tags::new() }));
+        app.store.merge_loaded(g);
+        app.cam.zoom = APT_MIN_ZOOM - 1.0;
+        app.select_listed(vec![ERef::node(1)]);
+        assert_eq!(app.selected, None);
+        assert_eq!(app.status, "This feature isn't drawn this far out: zoom in to select it");
+        // With the group off too, zooming in wouldn't be enough.
+        app.features.set("dots", false);
+        app.select_listed(vec![ERef::node(1)]);
+        assert_eq!(app.status, "This feature is hidden: turn on its group in Map features");
+    }
+
+    #[test]
+    fn picking_a_hidden_feature_from_a_list_says_why() {
+        let mut app = test_app();
+        let mut g = Graph::default();
+        for (id, lon, lat) in [(1, -0.1, 51.5), (2, -0.0999, 51.5), (3, -0.0999, 51.5001)] {
+            g.put(Entity::Node(Node { id, version: 1, lon, lat, tags: Tags::new() }));
+        }
+        let tags: Tags = [("building".to_string(), "yes".to_string())].into_iter().collect();
+        g.put(Entity::Way(Way { id: 10, version: 1, nodes: vec![1, 2, 3, 1], tags }));
+        app.store.merge_loaded(g);
+        app.select_listed(vec![ERef::way(10)]);
+        assert_eq!(app.selected, Some(ERef::way(10)));
+        app.features.set("buildings", false);
+        for r in [ERef::way(10), ERef::node(1)] {
+            app.status.clear();
+            app.select_listed(vec![r]);
+            assert_eq!(app.selected, None);
+            assert_eq!(app.status, "This feature is hidden: turn on Buildings in Map features");
+        }
+        assert!(!app.features.is_on("buildings"), "the map's settings are left alone");
+    }
+}
+
+#[cfg(test)]
+mod ops_tests {
+    use super::*;
+
+    #[test]
+    fn a_line_leaves_a_cafe_beside_it_alone() {
+        let presets = crate::presets::shared();
+        let tags = |k: &str, v: &str| -> Tags { [(k.to_string(), v.to_string())].into_iter().collect() };
+        let mut s = Store::new();
+        let cafe = s.add_node(0.0, 0.0, tags("amenity", "cafe"));
+        let gate = s.add_node(0.001, 0.0, tags("barrier", "gate"));
+        let bare = s.add_node(0.002, 0.0, Tags::new());
+        assert!(!line_may_use(presets, &s, cafe));
+        assert!(line_may_use(presets, &s, gate));
+        assert!(line_may_use(presets, &s, bare));
+        // Once on a way, it is a vertex whatever its tags say.
+        s.start_way(bare, cafe);
+        assert!(line_may_use(presets, &s, cafe));
+    }
+}
+
+#[cfg(test)]
+mod incomplete_delete_tests {
+    use super::*;
+    use crate::osm::{Graph, Member, Node, Relation, Way};
+
+    const WHY: &str = "This can't be deleted because it hasn't been fully downloaded.";
+
+    /// A multipolygon of ring 10 and, unless `whole`, one that isn't loaded.
+    fn app(whole: bool) -> App {
+        let mut g = Graph::default();
+        for id in 1..=3 {
+            g.put(Entity::Node(Node { id, version: 1, lon: -0.1 + id as f64 * 1e-5, lat: 51.5 + (id % 2) as f64 * 1e-5, tags: Tags::new() }));
+        }
+        g.put(Entity::Way(Way { id: 10, version: 1, nodes: vec![1, 2, 3, 1], tags: Tags::new() }));
+        let mut members = vec![Member { kind: Kind::Way, id: 10, role: "outer".into() }];
+        if !whole {
+            members.push(Member { kind: Kind::Way, id: 11, role: "outer".into() });
+        }
+        let tags = [("type".to_string(), "multipolygon".to_string())].into_iter().collect();
+        g.put(Entity::Relation(Relation { id: 90, version: 1, members, tags }));
+        let mut app = test_app();
+        app.store.merge_loaded(g);
+        app
+    }
+
+    #[test]
+    fn a_partly_loaded_relation_cant_be_deleted() {
+        let r = ERef::relation(90);
+        let mut app = app(false);
+        // What the inspector's button asks.
+        assert_eq!(app.delete_blocked_why(r), Some(WHY));
+        let item = app.menu_items(r).into_iter().find(|i| i.op == menu_ui::Op::Delete).unwrap();
+        assert_eq!(item.disabled.as_deref(), Some(WHY));
+        app.run_op(menu_ui::Op::Delete, r);
+        assert_eq!(app.status, WHY);
+        app.status.clear();
+        app.multi = vec![ERef::node(1), r];
+        app.delete_multi();
+        assert_eq!(app.status, WHY);
+        assert!(!app.store.has_changes());
+    }
+
+    #[test]
+    fn a_complete_relation_still_deletes_with_its_rings() {
+        let r = ERef::relation(90);
+        let mut app = app(true);
+        assert_eq!(app.delete_blocked_why(r), None);
+        app.run_op(menu_ui::Op::Delete, r);
+        assert!(app.store.cur.relations.is_empty() && app.store.cur.ways.is_empty() && app.store.cur.nodes.is_empty(), "{}", app.status);
+    }
+}
+
+#[cfg(test)]
+mod stale_cache_tests {
+    use super::*;
+
+    fn road(lon: f64) -> Graph {
+        let mut g = Graph::default();
+        for (id, lon) in [(1, lon), (2, lon + 0.0002)] {
+            g.put(Entity::Node(Node { id, version: 1, lon, lat: 51.5, tags: Tags::new() }));
+        }
+        let tags: Tags = [("highway".to_string(), "residential".to_string())].into_iter().collect();
+        g.put(Entity::Way(Way { id: 10, version: 1, nodes: vec![1, 2], tags }));
+        g
+    }
+
+    /// Real frames until the map is built for the data.
+    fn settle(app: &mut App, ctx: &egui::Context) {
+        let t = Instant::now();
+        loop {
+            let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0))), ..Default::default() };
+            let _ = ctx.run(raw, |ctx| eframe::App::update(app, ctx, &mut eframe::Frame::_new_kittest()));
+            if app.origin.is_none() || (app.build_job.is_none() && app.segs_rev == app.store.revision) {
+                return;
+            }
+            assert!(t.elapsed().as_secs() < 30, "the map is never built");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn every_server_switch_builds_the_new_map_and_leaves_nothing_of_the_old() {
+        let mut app = test_app();
+        app.shot = None;
+        app.auto_load = false;
+        // No imagery: nothing is fetched.
+        app.tiles.source = app.tiles.sources.iter().position(|s| s.url.is_empty()).unwrap();
+        app.origin = None;
+        let ctx = egui::Context::default();
+        app.merge_tile((0, 0), road(-0.1), 0);
+        settle(&mut app, &ctx);
+        assert!(!app.geo.segs.is_empty());
+        for server in [1, 0, 1] {
+            app.enter_server(server);
+            assert!(app.geo.segs.is_empty() && app.live_geo.is_none() && app.added_geo.is_none());
+            assert!(app.pois.is_empty() && app.area_labels.is_empty() && app.icon_vertices.is_empty());
+            settle(&mut app, &ctx);
+            let gen = app.geo_gen;
+            app.merge_tile((0, 0), road(-0.1001), 0);
+            settle(&mut app, &ctx);
+            assert!(app.geo_gen > gen && !app.geo.segs.is_empty(), "the map of server {server} isn't built");
+        }
+    }
+
+    #[test]
+    fn a_revision_never_repeats() {
+        let mut app = test_app();
+        let mut seen = vec![app.store.revision];
+        let mut next = |app: &App, what: &str| {
+            assert!(app.store.revision > *seen.iter().max().unwrap(), "{what}: {} after {seen:?}", app.store.revision);
+            seen.push(app.store.revision);
+        };
+        app.merge_tile((0, 0), road(-0.1), 0);
+        next(&app, "load");
+        app.store.move_node(1, -0.1001, 51.5);
+        next(&app, "edit");
+        for _ in 0..2 {
+            app.toggle_original();
+            next(&app, "original on");
+            app.toggle_original();
+            next(&app, "original off");
+        }
+        app.reset_data();
+        next(&app, "clear");
+        app.merge_tile((0, 0), road(-0.1), 0);
+        next(&app, "load again");
+    }
+}
+
+#[cfg(test)]
+mod preset_cache_tests {
+    use super::*;
+
+    fn place(tags: &[(&str, &str)]) -> Graph {
+        let mut g = Graph::default();
+        let tags = tags.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        g.put(Entity::Node(Node { id: 1, version: 1, lon: -0.1, lat: 51.5, tags }));
+        g
+    }
+
+    /// The preset of the one pin, checked against a match made afresh.
+    fn pin(app: &mut App) -> Option<u32> {
+        app.refresh_points();
+        let tags = &app.store.cur.nodes[&1].tags;
+        let fresh = app.presets.match_tags(tags, crate::presets::Geom::Point);
+        assert_eq!(app.pois, [(1, fresh)]);
+        fresh
+    }
+
+    #[test]
+    fn a_reload_without_versions_matches_the_new_type() {
+        let mut app = test_app();
+        app.store.merge_loaded(place(&[("shop", "bakery")]));
+        let bakery = pin(&mut app);
+        app.reset_data();
+        app.store.merge_loaded(place(&[("shop", "chemist")]));
+        assert_ne!(pin(&mut app), bakery);
+    }
+
+    #[test]
+    fn a_tag_added_by_a_later_load_is_matched() {
+        let mut app = test_app();
+        app.store.merge_loaded(place(&[("name", "Corner")]));
+        let plain = pin(&mut app);
+        app.store.merge_loaded(place(&[("name", "Corner"), ("shop", "chemist")]));
+        assert_ne!(pin(&mut app), plain);
     }
 }

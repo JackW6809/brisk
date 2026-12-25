@@ -2,7 +2,6 @@
 //! left/right/both-sides tag keys, alternative keys, "key=value" text and
 //! speed units. Nothing here draws anything.
 
-use super::MAX_LEN;
 use crate::osm::model::Tags;
 use crate::presets::Field;
 
@@ -209,17 +208,67 @@ pub(crate) fn set_alt_keys(out: &mut Tags, key: &str, keys: &[String], value: &s
 }
 
 /// Sets or (for an empty value) removes a tag. Returns true if it changed.
+/// Nothing is cut here: how long a value may be depends on the data, so the
+/// inspector cuts what it changed.
 pub fn set_value(out: &mut Tags, key: &str, value: &str) -> bool {
-    let v: String = value.trim().chars().take(MAX_LEN).collect();
-    if out.get(key).map(|s| s.as_str()).unwrap_or("") == v {
+    let cur = out.get(key).map(|s| s.as_str()).unwrap_or("");
+    // A box left as it was, spaces and all, changes nothing.
+    let v = value.trim();
+    if cur == value || cur == v {
         return false;
     }
     if v.is_empty() {
         out.remove(key);
     } else {
-        out.insert(key.to_string(), v);
+        out.insert(key.to_string(), v.to_string());
     }
     true
+}
+
+/// What Enter in a combo's filter box takes from the listed values: the one
+/// typed in full (its value, else its label), else the first that starts
+/// with the text.
+#[derive(Default)]
+pub(super) struct EnterPick {
+    value: Option<String>,
+    label: Option<String>,
+    first: Option<String>,
+}
+
+impl EnterPick {
+    /// One listed value; `q` is the typed text in lower case.
+    pub(super) fn note(&mut self, v: &str, l: &str, q: &str) {
+        let (lv, ll) = (v.to_lowercase(), l.to_lowercase());
+        if lv == q {
+            self.value.get_or_insert_with(|| v.to_string());
+        }
+        if ll == q {
+            self.label.get_or_insert_with(|| v.to_string());
+        }
+        if lv.starts_with(q) || ll.starts_with(q) {
+            self.first.get_or_insert_with(|| v.to_string());
+        }
+    }
+
+    pub(super) fn take(&mut self) -> Option<String> {
+        self.value.take().or_else(|| self.label.take()).or_else(|| self.first.take())
+    }
+}
+
+/// The Text view's "key=value" lines. As in iD, a key or value with a line
+/// break, a quote mark or a backslash is written as a JSON string. A JSON
+/// value on one line stays as it is, to be read and edited there.
+pub(super) fn tags_text(tags: &Tags) -> String {
+    let quote = |s: &str, key: bool| {
+        let breaks = s.contains(['\n', '\r']);
+        let special = breaks || s.contains(['"', '\\']) || (key && s.contains('='));
+        if special && (breaks || key || super::tagtext::parse_json(s).is_none()) {
+            serde_json::Value::from(s).to_string()
+        } else {
+            s.to_string()
+        }
+    };
+    tags.iter().map(|(k, v)| format!("{}={}", quote(k, true), quote(v, false))).collect::<Vec<_>>().join("\n")
 }
 
 pub(super) fn field_like(f: &Field) -> Field {
@@ -255,7 +304,7 @@ pub fn parse_tags(text: &str, limit: Option<usize>) -> Result<Tags, String> {
             continue;
         }
         let Ok((k, v)) = super::tagtext::check_line(line, limit) else { return Err(line.to_string()) };
-        t.insert(k.to_string(), v.to_string());
+        t.insert(super::tagtext::unquote(k).into_owned(), super::tagtext::unquote(v).into_owned());
     }
     Ok(t)
 }

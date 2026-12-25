@@ -19,6 +19,7 @@
 
 use eframe::egui;
 use eframe::egui_wgpu::{self, wgpu};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
@@ -431,6 +432,22 @@ fn fs(o: O) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// Set when a map had more in it than one GPU buffer can hold.
+static CUT_SHORT: AtomicBool = AtomicBool::new(false);
+
+/// Whether some of the map was left undrawn since this was last asked.
+pub fn take_cut_short() -> bool {
+    CUT_SHORT.swap(false, Ordering::Relaxed)
+}
+
+/// How many items a buffer for `items` of `item_size` bytes is made to
+/// hold, and how many of them go in it, given the device's largest buffer.
+/// Rounded up to a power of two (so it grows rarely) as far as that allows.
+fn buffer_capacity(items: usize, item_size: usize, max_bytes: u64) -> (usize, usize) {
+    let max = (max_bytes / item_size as u64) as usize;
+    (items.next_power_of_two().min(max), items.min(max))
+}
+
 struct InstanceBuf {
     buf: Option<wgpu::Buffer>,
     capacity: usize,
@@ -443,12 +460,16 @@ impl InstanceBuf {
     }
 
     fn upload<T: bytemuck::Pod>(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, data: &[T], label: &str) {
+        let (cap, fits) = buffer_capacity(data.len(), std::mem::size_of::<T>(), device.limits().max_buffer_size);
+        if fits < data.len() {
+            CUT_SHORT.store(true, Ordering::Relaxed);
+        }
+        let data = &data[..fits];
         self.count = data.len() as u32;
         if data.is_empty() {
             return;
         }
         if data.len() > self.capacity {
-            let cap = data.len().next_power_of_two();
             self.buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
                 size: (cap * std::mem::size_of::<T>()) as u64,
@@ -481,7 +502,9 @@ impl GeoBufs {
         self.covered = g.covered.min(g.segs.len() as u32);
         self.bands.upload(device, queue, &g.bands, "brisk bands");
         self.fan.upload(device, queue, &g.fan, "brisk fans");
-        self.areas = g.areas.clone();
+        // An area whose outline or band didn't all fit is left out: drawing
+        // past the end of a buffer is an error too.
+        self.areas = g.areas.iter().filter(|a| a.fan.1 <= self.fan.count && a.band.1 <= self.bands.count).cloned().collect();
     }
 }
 
@@ -509,6 +532,9 @@ pub struct LineRenderer {
     uniforms: wgpu::Buffer,
     /// The map, uploaded when the data changes.
     main: GeoBufs,
+    /// Data added on its own, drawn over the map and under `live`.
+    added: GeoBufs,
+    added_rev: u64,
     /// What a drag is moving, uploaded every drag frame and drawn on top.
     live: GeoBufs,
     target: Option<Target>,
@@ -728,6 +754,8 @@ impl LineRenderer {
             bind_group,
             uniforms,
             main: GeoBufs::new(),
+            added: GeoBufs::new(),
+            added_rev: u64::MAX,
             live: GeoBufs::new(),
             target: None,
             uploaded_rev: u64::MAX,
@@ -780,6 +808,9 @@ impl Uniforms {
 pub struct MapCallback {
     pub uniforms: Uniforms,
     pub geometry: Option<(u64, Arc<Geometry>)>,
+    /// Geometry of data added on its own (numbered, uploaded when the number
+    /// changes), drawn over `geometry`.
+    pub added: Option<(u64, Arc<Geometry>)>,
     /// Drag-time geometry drawn over `geometry`, rebuilt every frame.
     pub live: Option<Arc<Geometry>>,
 }
@@ -800,6 +831,20 @@ impl egui_wgpu::CallbackTrait for MapCallback {
             if *rev != r.uploaded_rev {
                 r.uploaded_rev = *rev;
                 r.main.upload(device, queue, g);
+            }
+        }
+        match &self.added {
+            Some((n, g)) => {
+                if *n != r.added_rev {
+                    r.added_rev = *n;
+                    r.added.upload(device, queue, g);
+                }
+            }
+            None => {
+                r.added_rev = u64::MAX;
+                r.added.segs.count = 0;
+                r.added.covered = 0;
+                r.added.areas.clear();
             }
         }
         match &self.live {
@@ -834,7 +879,7 @@ impl egui_wgpu::CallbackTrait for MapCallback {
         });
         pass.set_bind_group(0, &r.bind_group, &[]);
 
-        for b in [&r.main, &r.live] {
+        for b in [&r.main, &r.added, &r.live] {
             // Lines under the areas first (tunnels, waterways, ...).
             if let (Some(buf), n) = (&b.segs.buf, b.covered.min(b.segs.count)) {
                 if n > 0 {
@@ -896,4 +941,21 @@ impl egui_wgpu::CallbackTrait for MapCallback {
 pub fn low_zoom_threshold(lat: f64) -> f64 {
     let a = lat.abs().min(60.0);
     18.5 - (a / 60.0) * 1.5
+}
+
+#[cfg(test)]
+mod buffer_size_tests {
+    use super::*;
+
+    #[test]
+    fn a_buffer_is_never_bigger_than_the_device_allows() {
+        let limit = 256 << 20;
+        // 4,194,305 segments round up to 8,388,608, which is over.
+        let (cap, fits) = buffer_capacity(4_194_305, 36, limit);
+        assert_eq!(fits, 4_194_305);
+        assert!(cap >= fits && cap as u64 * 36 <= limit);
+        let (cap, fits) = buffer_capacity(10_000_000, 36, limit);
+        assert!(fits == cap && cap as u64 * 36 <= limit);
+        assert_eq!(buffer_capacity(1000, 36, limit), (1024, 1000));
+    }
 }

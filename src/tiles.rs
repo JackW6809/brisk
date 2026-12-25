@@ -139,6 +139,11 @@ enum Reply {
     Image(ColorImage),
 }
 
+/// How much of a failed tile's wait is left, having waited `elapsed`.
+fn retry_left(elapsed: std::time::Duration) -> std::time::Duration {
+    RETRY.saturating_sub(elapsed)
+}
+
 pub struct Tiles {
     pub sources: Vec<Source>,
     pub source: usize,
@@ -404,7 +409,7 @@ impl Tiles {
                     }
                     Some(Slot::Loading) => {}
                     Some(Slot::Failed(at)) if at.elapsed() < RETRY => {
-                        ctx.request_repaint_after(RETRY - at.elapsed());
+                        ctx.request_repaint_after(retry_left(at.elapsed()));
                         failed = true;
                     }
                     _ => {
@@ -564,5 +569,18 @@ mod tests {
         assert_eq!(tile_url("a{u}", 3, 3, 5), "a213");
         assert_eq!(tile_url("https://s{switch:1,2,3}.t/{z}/{x}/{y}", 1, 1, 1), "https://s3.t/1/1/1");
         assert_eq!(tile_url("{z}/{x}/{-y}", 2, 1, 0), "2/1/3");
+    }
+}
+
+#[cfg(test)]
+mod retry_wait_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_wait_that_has_just_ended_is_zero() {
+        assert_eq!(retry_left(Duration::ZERO), RETRY);
+        assert_eq!(retry_left(RETRY), Duration::ZERO);
+        assert_eq!(retry_left(RETRY + Duration::from_nanos(1)), Duration::ZERO);
     }
 }

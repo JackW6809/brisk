@@ -301,14 +301,13 @@ pub fn run(args: &[String]) -> Result<()> {
         let base = store3.base.get(r).unwrap();
         let mine = store3.cur.get(r);
         match crate::osm::merge::merge(&base, mine.as_ref(), theirs.as_ref()) {
-            crate::osm::merge::Merge::Clean(local) => {
-                store3.rebase(r, theirs, local, "Merge server changes");
+            crate::osm::merge::Merge::Clean(_) => {
+                store3.keep(r, theirs);
                 clean += 1;
             }
             crate::osm::merge::Merge::Conflict(why) => {
                 println!("  conflict on {r}: {}", why.join("; "));
-                let keep = crate::osm::merge::keep_mine(mine.as_ref(), theirs.as_ref());
-                store3.rebase(r, theirs, keep, "Keep my version");
+                store3.keep(r, theirs);
                 clashed.push(r);
             }
         }

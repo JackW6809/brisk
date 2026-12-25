@@ -1,5 +1,6 @@
 //! OSM XML: reading API responses and writing osmChange uploads.
 
+use std::collections::HashSet;
 use super::model::*;
 use anyhow::{anyhow, Context, Result};
 use quick_xml::events::{BytesStart, Event};
@@ -33,14 +34,22 @@ enum Open {
 }
 
 /// Parses an `<osm>` document (the /map, /node, /way... responses).
-/// Entities with `visible="false"` are skipped.
+/// Entities with `visible="false"` are skipped. Anything that isn't a whole
+/// document is an error: it says nothing about what is on the server.
 pub fn parse_osm(bytes: &[u8]) -> Result<Graph> {
+    Ok(parse_osm_answer(bytes)?.0)
+}
+
+/// `parse_osm`, and what the document lists as not visible: deleted.
+pub fn parse_osm_answer(bytes: &[u8]) -> Result<(Graph, HashSet<ERef>)> {
     let mut reader = Reader::from_reader(bytes);
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
     let mut g = Graph::default();
     let mut open = Open::None;
     let mut open_visible = true;
+    let mut hidden = HashSet::new();
+    let mut whole = false;
 
     loop {
         let ev = reader.read_event_into(&mut buf).context("reading OSM XML")?;
@@ -49,8 +58,9 @@ pub fn parse_osm(bytes: &[u8]) -> Result<Graph> {
             Event::Empty(e) => (Some(e.clone()), true),
             Event::End(e) => {
                 let name = e.name();
+                whole |= name.as_ref() == b"osm";
                 if matches!(name.as_ref(), b"node" | b"way" | b"relation") {
-                    finish(&mut g, std::mem::replace(&mut open, Open::None), open_visible);
+                    finish(&mut g, &mut hidden, std::mem::replace(&mut open, Open::None), open_visible);
                 }
                 (None, false)
             }
@@ -59,6 +69,7 @@ pub fn parse_osm(bytes: &[u8]) -> Result<Graph> {
         };
         if let Some(e) = e {
             let name = e.name();
+            whole |= empty && name.as_ref() == b"osm";
             match name.as_ref() {
                 b"node" => {
                     let a = attrs(&e)?;
@@ -71,7 +82,7 @@ pub fn parse_osm(bytes: &[u8]) -> Result<Graph> {
                         tags: Tags::new(),
                     });
                     if empty {
-                        finish(&mut g, std::mem::replace(&mut open, Open::None), open_visible);
+                        finish(&mut g, &mut hidden, std::mem::replace(&mut open, Open::None), open_visible);
                     }
                 }
                 b"way" => {
@@ -84,7 +95,7 @@ pub fn parse_osm(bytes: &[u8]) -> Result<Graph> {
                         tags: Tags::new(),
                     });
                     if empty {
-                        finish(&mut g, std::mem::replace(&mut open, Open::None), open_visible);
+                        finish(&mut g, &mut hidden, std::mem::replace(&mut open, Open::None), open_visible);
                     }
                 }
                 b"relation" => {
@@ -97,7 +108,7 @@ pub fn parse_osm(bytes: &[u8]) -> Result<Graph> {
                         tags: Tags::new(),
                     });
                     if empty {
-                        finish(&mut g, std::mem::replace(&mut open, Open::None), open_visible);
+                        finish(&mut g, &mut hidden, std::mem::replace(&mut open, Open::None), open_visible);
                     }
                 }
                 b"tag" => {
@@ -136,18 +147,24 @@ pub fn parse_osm(bytes: &[u8]) -> Result<Graph> {
         }
         buf.clear();
     }
-    Ok(g)
+    if !whole {
+        return Err(anyhow!("the answer isn't a whole OSM document"));
+    }
+    Ok((g, hidden))
 }
 
-fn finish(g: &mut Graph, open: Open, visible: bool) {
-    if !visible {
-        return;
-    }
-    match open {
-        Open::Node(n) => g.put(Entity::Node(n)),
-        Open::Way(w) => g.put(Entity::Way(w)),
-        Open::Relation(r) => g.put(Entity::Relation(r)),
-        Open::None => {}
+/// Puts a finished element in `g`, or notes it in `hidden` if not visible.
+fn finish(g: &mut Graph, hidden: &mut HashSet<ERef>, open: Open, visible: bool) {
+    let e = match open {
+        Open::Node(n) => Entity::Node(n),
+        Open::Way(w) => Entity::Way(w),
+        Open::Relation(r) => Entity::Relation(r),
+        Open::None => return,
+    };
+    if visible {
+        g.put(e);
+    } else {
+        hidden.insert(e.eref());
     }
 }
 
@@ -331,8 +348,16 @@ pub fn parse_diff_result(bytes: &[u8]) -> Result<Vec<DiffRow>> {
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
     let mut rows = Vec::new();
+    // Without its end, the reply was cut short (or isn't one at all).
+    let mut whole = false;
     loop {
-        match reader.read_event_into(&mut buf)? {
+        let event = reader.read_event_into(&mut buf)?;
+        match &event {
+            Event::End(e) => whole |= e.name().as_ref() == b"diffResult",
+            Event::Empty(e) => whole |= e.name().as_ref() == b"diffResult",
+            _ => {}
+        }
+        match event {
             Event::Start(e) | Event::Empty(e) => {
                 let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
                 if let Some(kind) = Kind::parse(&name) {
@@ -349,6 +374,9 @@ pub fn parse_diff_result(bytes: &[u8]) -> Result<Vec<DiffRow>> {
             _ => {}
         }
         buf.clear();
+    }
+    if !whole {
+        anyhow::bail!("incomplete diffResult");
     }
     Ok(rows)
 }

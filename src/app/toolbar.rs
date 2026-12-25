@@ -14,19 +14,23 @@ impl App {
         self.selected.or_else(|| self.multi.first().copied())
     }
 
+    /// Keeps `rail_prev` current and opens the panel when a pane is chosen
+    /// from anywhere. Selecting or deselecting never opens or folds it: the
+    /// panel's state is the user's, and it shows the selected feature
+    /// whenever it is open.
     pub(super) fn sync_rail(&mut self) {
-        let sel = self.rail_sel();
-        let now = (sel, self.pane);
+        let now = (self.rail_sel(), self.pane);
         if now != self.rail_prev {
-            if sel.is_some() && sel != self.rail_prev.0 {
-                self.rail_open = true;
-            } else if self.pane != self.rail_prev.1 && self.pane != Pane::Start {
-                self.rail_open = true;
-            } else if sel.is_none() && self.rail_prev.0.is_some() && self.pane == Pane::Start {
-                self.rail_open = false;
-            }
+            self.rail_open = rail_open_after(self.rail_open, self.rail_prev.1, self.pane);
             self.rail_prev = now;
         }
+    }
+
+    /// Opens the panel on the selected feature, for one the user has just
+    /// drawn: it needs its type chosen there.
+    pub(super) fn open_panel_for_new(&mut self) {
+        self.rail_open = true;
+        self.rail_prev = (self.rail_sel(), self.pane);
     }
 
     /// The icon rail down the left edge: one button per panel; a second
@@ -403,7 +407,7 @@ impl App {
     }
 
     /// Moves to `self.servers[server]`, dropping the loaded data.
-    fn enter_server(&mut self, server: usize) {
+    pub(super) fn enter_server(&mut self, server: usize) {
         self.server = server;
         self.last_added = None;
         self.last_addr = None;
@@ -414,6 +418,7 @@ impl App {
         self.whoami = None;
         self.origin = None;
         self.reset_data();
+        self.drop_drawn();
         self.sync_mode();
         self.status = format!("Switched to {}", self.servers[server].name);
     }
@@ -470,5 +475,36 @@ mod tests {
         assert!(t.tip.starts_with("No changes to save"));
         assert_eq!(clear_text(1, true).title, "Clear 1 edit step?");
         assert_eq!(clear_text(0, false).tip, "No edits to clear");
+    }
+}
+
+/// Whether the panel is open after the pane changed from `was` to `now`: a
+/// pane picked from anywhere opens it, and nothing else does.
+fn rail_open_after(open: bool, was: Pane, now: Pane) -> bool {
+    open || (now != was && now != Pane::Start)
+}
+
+#[cfg(test)]
+mod rail_tests {
+    use super::*;
+
+    #[test]
+    fn a_pane_choice_opens_the_panel() {
+        assert!(rail_open_after(false, Pane::Start, Pane::Issues));
+        assert!(rail_open_after(false, Pane::Issues, Pane::Save));
+    }
+
+    #[test]
+    fn selecting_or_deselecting_leaves_the_panel_as_it_was() {
+        // Neither changes the pane, so a closed panel stays closed and an
+        // open one stays open.
+        assert!(!rail_open_after(false, Pane::Start, Pane::Start));
+        assert!(rail_open_after(true, Pane::Start, Pane::Start));
+        assert!(!rail_open_after(false, Pane::Issues, Pane::Issues));
+    }
+
+    #[test]
+    fn going_back_to_the_start_pane_does_not_open_it() {
+        assert!(!rail_open_after(false, Pane::Issues, Pane::Start));
     }
 }

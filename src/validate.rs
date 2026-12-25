@@ -290,7 +290,10 @@ pub fn validate(store: &Store, scope: Scope) -> Vec<Issue> {
         };
         let Some(tags) = tags else { continue };
         let vertex = r.kind == Kind::Node && cx.parents.get(&r.id).is_some_and(|p| !p.is_empty());
-        if let Some((subtype, message)) = missing_tag(tags, r.kind, vertex, members.contains(r)) {
+        // A point the server has deleted is for the check at Save to ask
+        // about, not an unused one of yours.
+        let deleted = r.kind == Kind::Node && store.gone.contains_key(&r.id);
+        if let Some((subtype, message)) = missing_tag(tags, r.kind, vertex, members.contains(r)).filter(|_| !deleted) {
             let at = match r.kind {
                 Kind::Node => cx.pos(r.id),
                 Kind::Way => g.ways.get(&r.id).map(|w| cx.mid(w)),

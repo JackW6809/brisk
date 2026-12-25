@@ -17,7 +17,7 @@ impl App {
     fn review_preset(&self, e: &Entity) -> Option<String> {
         use crate::presets::Geom;
         let geom = match e {
-            Entity::Node(n) if !self.store.parent_ways(n.id).is_empty() => Geom::Vertex,
+            Entity::Node(n) if !self.features.standalone(&self.store, n.id) => Geom::Vertex,
             Entity::Node(_) => Geom::Point,
             Entity::Way(w) if w.is_closed() && style::is_area(&w.tags) => Geom::Area,
             Entity::Way(_) => Geom::Line,
@@ -55,9 +55,10 @@ impl App {
             }
         });
         if let Some(r) = go {
-            self.set_selection(vec![r]);
             let view = self.view;
             self.zoom_to(r, view);
+            // After the zoom: some points only show close in.
+            self.select_listed(vec![r]);
         }
         self.export_buttons(ui);
     }

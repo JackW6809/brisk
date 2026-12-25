@@ -7,13 +7,17 @@ use crate::measure::{self, Part, Shape};
 use crate::osm::history::{self, Entry};
 use egui::{vec2, Align2, RichText};
 
+/// How long a failed history lookup stands before it is tried again.
+const HISTORY_RETRY: std::time::Duration = std::time::Duration::from_secs(20);
+
 /// What a history lookup has come to.
 #[derive(Clone, Debug)]
 pub(crate) enum Hist {
     Loading,
     /// The entry for the version loaded (if the server had one) and how many versions there are.
     Done(Option<Entry>, usize),
-    Failed(String),
+    /// Why, and when: it is asked again after `HISTORY_RETRY`.
+    Failed(String, Instant),
 }
 
 /// A lookup: server, feature, and the version loaded (a save makes a new one).
@@ -68,7 +72,7 @@ impl App {
             match r.kind {
                 Kind::Node => match g.nodes.get(&r.id) {
                     Some(n) => {
-                        let shape = if self.store.parent_ways(n.id).is_empty() { Shape::Point } else { Shape::Vertex };
+                        let shape = if self.features.standalone(&self.store, n.id) { Shape::Point } else { Shape::Vertex };
                         parts.push(Part::new(shape, vec![(n.id, n.lon, n.lat)]));
                     }
                     None => missing = true,
@@ -121,8 +125,14 @@ impl App {
         }
         let version = self.store.cur.get(r).map(|e| e.version()).unwrap_or(0);
         let key = (self.server, r, version);
-        if let std::collections::hash_map::Entry::Vacant(slot) = self.info.cache.entry(key) {
-            slot.insert(Hist::Loading);
+        // A failed lookup is asked again after a while: the network may be back.
+        let wanted = match self.info.cache.get(&key) {
+            None => true,
+            Some(Hist::Failed(_, at)) => at.elapsed() >= HISTORY_RETRY,
+            Some(_) => false,
+        };
+        if wanted {
+            self.info.cache.insert(key, Hist::Loading);
             let (api, tx, ctx) = (self.api.clone(), self.tx.clone(), ctx.clone());
             std::thread::spawn(move || {
                 let result = api.history(r.kind, r.id).map_err(|e| e.to_string());
@@ -137,7 +147,7 @@ impl App {
     pub(super) fn history_arrived(&mut self, key: HistKey, result: Result<Vec<Entry>, String>) {
         let h = match result {
             Ok(list) => Hist::Done(history::pick(&list, key.2).cloned(), list.len()),
-            Err(e) => Hist::Failed(e),
+            Err(e) => Hist::Failed(e, Instant::now()),
         };
         self.info.cache.insert(key, h);
     }
@@ -236,7 +246,7 @@ impl App {
             None | Some(Hist::Loading) => {
                 ui.label("Loading…");
             }
-            Some(Hist::Failed(e)) => {
+            Some(Hist::Failed(e, _)) => {
                 ui.label(format!("Couldn't get the history: {e}"));
             }
             Some(Hist::Done(None, _)) => {
@@ -269,5 +279,27 @@ impl App {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod layers_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_history_lookup_is_tried_again() {
+        let mut app = super::super::test_app();
+        // Nothing listens here: no server is contacted.
+        app.api = crate::osm::api::Api::new(crate::osm::api::Server { url: "http://127.0.0.1:1".into(), ..Default::default() });
+        app.selected = Some(ERef::node(5));
+        let ctx = egui::Context::default();
+        let key = (app.server, ERef::node(5), 0);
+        app.history_arrived(key, Err("offline".into()));
+        app.history_wanted(&ctx);
+        assert!(matches!(app.info.cache[&key], Hist::Failed(..)), "not at once");
+        let Some(old) = Instant::now().checked_sub(HISTORY_RETRY) else { return };
+        app.info.cache.insert(key, Hist::Failed("offline".into(), old));
+        app.history_wanted(&ctx);
+        assert!(matches!(app.info.cache[&key], Hist::Loading));
     }
 }

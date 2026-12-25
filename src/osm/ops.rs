@@ -35,6 +35,10 @@ impl SquareBlock {
     }
 }
 
+/// A question to `square_blocked` (the revision, the way, the corner) and
+/// its answer.
+pub(super) type SquareAsked = ((u64, Id, Option<Id>), Option<SquareBlock>);
+
 /// iD's osmIsInterestingTag: any tag but a few bookkeeping ones.
 pub fn is_interesting_key(k: &str) -> bool {
     !matches!(k, "attribution" | "created_by" | "source" | "odbl") && !k.starts_with("source:") && !k.starts_with("tiger:")
@@ -148,10 +152,30 @@ pub struct SquarePlan {
     pub straights: Vec<(usize, [f64; 2])>,
 }
 
+/// The points on nearly straight stretches, which Square leaves out of the
+/// squaring. The tip of a sharp spike is one only if Square may drop it
+/// (`drops`): moved onto the outline it would land on its neighbour, so one
+/// that has to stay is a corner like any other.
+fn straight_points(pts: &[[f64; 2]], closed: bool, drops: &[bool]) -> Vec<usize> {
+    let (_, upper) = thresholds(SQUARE_THRESHOLD_DEG);
+    let n = pts.len();
+    (0..n)
+        .filter(|&i| {
+            if !closed && (i == 0 || i == n - 1) {
+                return false;
+            }
+            let (a, b, o) = (pts[(i + n - 1) % n], pts[(i + 1) % n], pts[i]);
+            let dot = normalized_dot(a, b, o);
+            o == a || o == b || dot < -upper || (dot > upper && drops[i])
+        })
+        .collect()
+}
+
 /// iD's actionOrthogonalize on `pts` (an open line's points, or a closed
 /// ring's without the repeated last one). `repeated[i]` marks a point
 /// whose node appears more than once (a self-intersection): it stays put.
-pub fn square_points(pts: &[[f64; 2]], closed: bool, repeated: &[bool]) -> SquarePlan {
+/// `drops[i]` marks a point Square may delete (see `straight_points`).
+pub fn square_points(pts: &[[f64; 2]], closed: bool, repeated: &[bool], drops: &[bool]) -> SquarePlan {
     let (lower, upper) = thresholds(SQUARE_THRESHOLD_DEG);
     let mut plan = SquarePlan::default();
     // The motion iD gives point i of `arr` (indices into the original
@@ -174,7 +198,8 @@ pub fn square_points(pts: &[[f64; 2]], closed: bool, repeated: &[bool]) -> Squar
         [0.0, 0.0]
     };
 
-    if pts.len() == 3 && !closed && !repeated[1] && normalized_dot(pts[0], pts[2], pts[1]).abs() > upper {
+    // Straight is about 180 degrees: a spike's near 0 has no line to move to.
+    if pts.len() == 3 && !closed && !repeated[1] && normalized_dot(pts[0], pts[2], pts[1]) < -upper {
         // One nearly straight corner: straighten it, moving it onto the
         // line between its neighbours.
         if let Some(p) = project_on(pts[1], &[pts[0], pts[2]]) {
@@ -197,34 +222,28 @@ pub fn square_points(pts: &[[f64; 2]], closed: bool, repeated: &[bool]) -> Squar
                 break;
             }
         }
-        let c = corner.0;
-        if arr[c] != pts[c] {
-            plan.moves.push((c, arr[c]));
+        // Squaring one corner can make another near square, which takes
+        // over: every one that moved goes in.
+        for (c, p) in arr.iter().enumerate() {
+            if *p != pts[c] {
+                plan.moves.push((c, *p));
+            }
         }
         return plan;
     }
 
     // Leave out points on nearly straight stretches, square the rest.
-    let n = pts.len();
-    let mut straights = Vec::new();
-    let mut idx = Vec::new();
-    for i in 0..n {
-        let mut dotp = 0.0;
-        if closed || (i > 0 && i < n - 1) {
-            let (a, b, o) = (pts[(i + n - 1) % n], pts[(i + 1) % n], pts[i]);
-            dotp = if o == a || o == b { 1.0 } else { normalized_dot(a, b, o) }.abs();
-        }
-        if dotp > upper {
-            straights.push(i);
-        } else {
-            idx.push(i);
-        }
-    }
+    let straights = straight_points(pts, closed, drops);
+    let idx: Vec<usize> = (0..pts.len()).filter(|i| !straights.contains(i)).collect();
     let mut simple: Vec<[f64; 2]> = idx.iter().map(|&i| pts[i]).collect();
     let mut best = simple.clone();
     let mut score = f64::INFINITY;
     let mut corner = (0usize, 1.0f64);
-    for _ in 0..1000 {
+    // The outline is scored before any corner moves: one square enough as
+    // it is stays put, or each press would nudge a large one again. Only
+    // its straight sides are still tidied.
+    let rounds = if square_score(&simple, closed) < SQUARE_EPSILON { 0 } else { 1000 };
+    for _ in 0..rounds {
         let m: Vec<[f64; 2]> = (0..simple.len()).map(|i| motion(&simple, &idx, i, &mut corner)).collect();
         for (p, d) in simple.iter_mut().zip(&m) {
             *p = [p[0] + d[0], p[1] + d[1]];
@@ -260,6 +279,19 @@ pub fn square_points(pts: &[[f64; 2]], closed: bool, repeated: &[bool]) -> Squar
     plan
 }
 
+/// A way (or one corner of it) as Square sees it.
+struct SquareShape {
+    way: Id,
+    nodes: Vec<Id>,
+    closed: bool,
+    pts: Vec<[f64; 2]>,
+    repeated: Vec<bool>,
+    /// The points Square may delete from a straight side or a spike.
+    drops: Vec<bool>,
+    /// No corner is left to square, only straight sides to tidy.
+    square: bool,
+}
+
 /// A way's nodes for Square: consecutive repeats dropped, and a closed
 /// way's last node left off. With `vertex`, only that corner and its
 /// neighbours (None if it is an end of an open way).
@@ -276,6 +308,15 @@ fn square_nodes(w: &Way, vertex: Option<Id>) -> Option<(Vec<Id>, bool)> {
     // An open triple, even on a closed way: only the selected corner moves,
     // never its neighbours.
     (first..last).find(|&i| nodes[i] == v).map(|i| (vec![nodes[(i + n - 1) % n], nodes[i], nodes[(i + 1) % n]], false))
+}
+
+/// Which of `nodes` appear more than once (a self-intersection).
+fn repeated_nodes(nodes: &[Id]) -> Vec<bool> {
+    let mut count: HashMap<Id, usize> = HashMap::new();
+    for n in nodes {
+        *count.entry(*n).or_default() += 1;
+    }
+    nodes.iter().map(|n| count[n] > 1).collect()
 }
 
 /// Ways joined end to end: (way, reversed) in order, and the nodes they make.
@@ -343,9 +384,11 @@ fn oldest(ids: &[Id]) -> Option<Id> {
     ids.iter().copied().reduce(|a, b| if older(b, a) { b } else { a })
 }
 
-/// Tags iD adds up when ways are joined.
+/// Counts iD adds up when ways are joined, and shares out when one is split.
+pub(crate) const SUMMABLE_TAGS: [&str; 4] = ["step_count", "parking:both:capacity", "parking:left:capacity", "parking:right:capacity"];
+
 fn summable(k: &str, a: &Tags, b: &Tags) -> bool {
-    matches!(k, "step_count" | "parking:both:capacity" | "parking:left:capacity" | "parking:right:capacity")
+    SUMMABLE_TAGS.contains(&k)
         && a.get(k).and_then(|v| v.parse::<f64>().ok()).is_some_and(f64::is_finite)
         && b.get(k).and_then(|v| v.parse::<f64>().ok()).is_some_and(f64::is_finite)
 }
@@ -462,35 +505,124 @@ impl Store {
     // ------------------------------------------------------------ square
 
     /// Why `wid` (or its corner at `vertex`) can't be squared, if it can't.
+    /// Asked in every frame while the way is selected, so the answer is kept
+    /// until the map changes.
     pub fn square_blocked(&self, wid: Id, vertex: Option<Id>) -> Option<SquareBlock> {
-        let Some(w) = self.cur.ways.get(&wid) else { return Some(SquareBlock::NotSquarish) };
+        let key = (self.revision, wid, vertex);
+        // A plain value, so it is whole whatever happened to another holder.
+        let mut seen = self.square_seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((asked, block)) = *seen {
+            if asked == key {
+                return block;
+            }
+        }
+        let block = self.square_shape(wid, vertex).and_then(|s| self.square_plan(&s)).err();
+        *seen = Some((key, block));
+        block
+    }
+
+    /// What Square would work on, unless the shape rules it out.
+    fn square_shape(&self, wid: Id, vertex: Option<Id>) -> Result<SquareShape, SquareBlock> {
+        let w = self.cur.ways.get(&wid).ok_or(SquareBlock::NotSquarish)?;
         if w.nodes.iter().any(|n| !self.cur.nodes.contains_key(n)) {
-            return Some(SquareBlock::NotDownloaded);
+            return Err(SquareBlock::NotDownloaded);
         }
-        let Some((nodes, closed)) = square_nodes(w, vertex) else { return Some(SquareBlock::EndVertex) };
-        let coords: Vec<[f64; 2]> = nodes.iter().filter_map(|n| self.point_of(*n)).collect();
-        match can_square(&coords, closed, vertex.is_some()) {
-            None => Some(SquareBlock::NotSquarish),
-            Some(0) => Some(SquareBlock::SquareEnough),
-            _ => None,
+        let (nodes, closed) = square_nodes(w, vertex).ok_or(SquareBlock::EndVertex)?;
+        let pts: Vec<[f64; 2]> = nodes.iter().filter_map(|n| self.point_of(*n)).collect();
+        let square = match can_square(&pts, closed, vertex.is_some()) {
+            None => return Err(SquareBlock::NotSquarish),
+            score => score == Some(0),
+        };
+        let repeated = repeated_nodes(&nodes);
+        // Three points or fewer lose none.
+        let drops: Vec<bool> = nodes.iter().zip(&repeated).map(|(&id, &twice)| nodes.len() > 3 && !twice && self.square_drops(id)).collect();
+        // A finely drawn curve or a thin sliver counts as straight nearly
+        // everywhere: dropping those nodes could leave no shape at all, and
+        // moving the ones that stay would flatten it.
+        if nodes.len() > 3 {
+            let straights = straight_points(&pts, closed, &drops);
+            let gone: HashSet<Id> = straights.iter().filter(|&&i| drops[i]).map(|&i| nodes[i]).collect();
+            let left: HashSet<Id> = w.nodes.iter().copied().filter(|n| !gone.contains(n)).collect();
+            if left.len() < if closed { 3 } else { 2 } || (closed && nodes.len() - straights.len() < 3) {
+                return Err(SquareBlock::NotSquarish);
+            }
         }
+        Ok(SquareShape { way: wid, nodes, closed, pts, repeated, drops, square })
+    }
+
+    /// What Square does to `s`: the button and the press both go by it.
+    fn square_plan(&self, s: &SquareShape) -> Result<SquarePlan, SquareBlock> {
+        let (nodes, pts, closed) = (&s.nodes, &s.pts, s.closed);
+        let dot = |i: usize| normalized_dot(pts[(i + 2) % 3], pts[(i + 1) % 3], pts[i]);
+        // With a right angle already, no other corner of a triple is near one.
+        let right = || (if closed { 0..3 } else { 1..2 }).any(|i| dot(i).abs() < SQUARE_EPSILON);
+        if s.square || (nodes.len() == 3 && right()) {
+            return Err(SquareBlock::SquareEnough);
+        }
+        let plan = square_points(pts, closed, &s.repeated, &s.drops);
+        // Under a millimetre on the ground is no move.
+        let lat = self.cur.nodes.get(&nodes[0]).map_or(0.0, |n| n.lat);
+        let moves = |&(i, p): &(usize, [f64; 2])| len(sub(p, pts[i])) * crate::geo::ground_factor(lat) >= 0.001;
+        if plan.moves.iter().any(moves) || plan.straights.iter().any(|m| s.drops[m.0] || moves(m)) {
+            // Thin and tangled shapes can fold up as their corners square.
+            if self.square_would_pile(s, &plan) {
+                return Err(SquareBlock::NotSquarish);
+            }
+            return Ok(plan);
+        }
+        // Square on three points moves at most corners near square and (open)
+        // a straight one; a sharp or blunt one counts as squarish all the same.
+        if nodes.len() == 3 {
+            let straight = !closed && (dot(1) + 1.0).abs() < SQUARE_EPSILON;
+            return Err(if plan.moves.is_empty() && !straight { SquareBlock::NotSquarish } else { SquareBlock::SquareEnough });
+        }
+        // With more, it takes a corner near square or straight to be square
+        // enough: a sharp one that has to stay doesn't make a shape squarish.
+        let (lower, upper) = thresholds(SQUARE_THRESHOLD_DEG);
+        let n = pts.len();
+        let (first, last) = if closed { (0, n) } else { (1, n - 1) };
+        let squarish = (first..last).any(|i| {
+            let dot = normalized_dot(pts[(i + n - 1) % n], pts[(i + 1) % n], pts[i]);
+            dot.abs() < lower || dot < -upper
+        });
+        Err(if squarish { SquareBlock::SquareEnough } else { SquareBlock::NotSquarish })
+    }
+
+    /// Whether `plan` would put two points of the way on top of each other:
+    /// more than half a metre apart now, within a centimetre after.
+    fn square_would_pile(&self, s: &SquareShape, plan: &SquarePlan) -> bool {
+        let Some(w) = self.cur.ways.get(&s.way) else { return false };
+        let factor = self.cur.nodes.get(&s.nodes[0]).map_or(1.0, |n| crate::geo::ground_factor(n.lat));
+        let new: HashMap<Id, [f64; 2]> = plan.moves.iter().chain(&plan.straights).map(|&(i, p)| (s.nodes[i], p)).collect();
+        let gone: HashSet<Id> = plan.straights.iter().filter(|m| s.drops[m.0]).map(|m| s.nodes[m.0]).collect();
+        let ids: HashSet<Id> = w.nodes.iter().copied().filter(|n| !gone.contains(n)).collect();
+        // Where each will be and was, from west to east so that only close
+        // ones are compared.
+        let mut at: Vec<([f64; 2], [f64; 2])> = ids.iter().filter_map(|id| self.point_of(*id).map(|was| (new.get(id).copied().unwrap_or(was), was))).collect();
+        at.sort_by(|a, b| a.0[0].total_cmp(&b.0[0]));
+        at.iter().enumerate().any(|(i, a)| {
+            at[i + 1..]
+                .iter()
+                .take_while(|b| (b.0[0] - a.0[0]) * factor < 0.01)
+                .any(|b| len(sub(a.0, b.0)) * factor < 0.01 && len(sub(a.1, b.1)) * factor > 0.5)
+        })
+    }
+
+    /// A node Square may drop from a straight side: only this way uses it
+    /// and it says nothing.
+    fn square_drops(&self, id: Id) -> bool {
+        self.parent_ways(id).len() == 1
+            && self.parent_relations(ERef::node(id)).is_empty()
+            && !has_interesting_tags(&self.cur.nodes[&id].tags)
     }
 
     /// Squares the corners of a way, or one corner (iD's Square, Q).
     pub fn square(&mut self, wid: Id, vertex: Option<Id>) -> Result<(), String> {
-        if let Some(b) = self.square_blocked(wid, vertex) {
-            return Err(b.reason().into());
-        }
+        let shape = self.square_shape(wid, vertex).map_err(SquareBlock::reason)?;
+        let plan = self.square_plan(&shape).map_err(SquareBlock::reason)?;
+        let SquareShape { nodes, closed, drops, .. } = shape;
         let mut w = self.cur.ways.get(&wid).cloned().ok_or("no such way")?;
         w.nodes.dedup();
-        let (nodes, closed) = square_nodes(&w, vertex).ok_or(SquareBlock::EndVertex.reason())?;
-        let pts: Vec<[f64; 2]> = nodes.iter().filter_map(|n| self.point_of(*n)).collect();
-        let mut count: HashMap<Id, usize> = HashMap::new();
-        for n in &nodes {
-            *count.entry(*n).or_default() += 1;
-        }
-        let repeated: Vec<bool> = nodes.iter().map(|n| count[n] > 1).collect();
-        let plan = square_points(&pts, closed, &repeated);
         let mut changes: Vec<(ERef, Option<Entity>)> = Vec::new();
         let place = |s: &Self, id: Id, p: [f64; 2]| {
             let mut n = s.cur.nodes[&id].clone();
@@ -503,10 +635,7 @@ impl Store {
         let mut gone = HashSet::new();
         for (i, p) in &plan.straights {
             let id = nodes[*i];
-            let plain = self.parent_ways(id).len() == 1
-                && self.parent_relations(ERef::node(id)).is_empty()
-                && !has_interesting_tags(&self.cur.nodes[&id].tags);
-            if plain {
+            if drops[*i] {
                 gone.insert(id);
                 changes.push((ERef::node(id), None));
             } else {
@@ -520,6 +649,8 @@ impl Store {
                     w.nodes.push(f);
                 }
             }
+            // The tip of a spur may have gone from between two visits.
+            w.nodes.dedup();
         }
         // As iD: a squared feature is no longer "nonsquare".
         w.tags.remove("nonsquare");
@@ -769,6 +900,9 @@ impl Store {
         self.commit("Merge", changes);
         while self.undo.len() > steps + 1 {
             self.merge_last_two("Merge");
+        }
+        if let Some(step) = self.undo.last_mut() {
+            step.joined.extend(plan.order.iter().filter(|(id, _)| *id != plan.survivor).map(|(id, _)| (*id, plan.survivor)));
         }
         Ok(plan.survivor)
     }
@@ -1293,7 +1427,7 @@ mod tests {
 
     #[test]
     fn square_straightens_a_nearly_straight_corner() {
-        let plan = square_points(&[[0.0, 0.0], [10.0, 0.5], [20.0, 0.0]], false, &[false; 3]);
+        let plan = square_points(&[[0.0, 0.0], [10.0, 0.5], [20.0, 0.0]], false, &[false; 3], &[false; 3]);
         assert_eq!(plan.moves.len(), 1);
         let (i, p) = plan.moves[0];
         assert_eq!(i, 1);
@@ -1593,5 +1727,246 @@ mod tests {
         assert_eq!(s.square_blocked(10, None), Some(SquareBlock::NotDownloaded));
         assert_eq!(s.square_blocked(99, None), Some(SquareBlock::NotSquarish));
         assert_eq!(SquareBlock::NotDownloaded.reason(), SquareBlock::NotDownloaded.reason());
+    }
+}
+
+#[cfg(test)]
+mod ops_tests {
+    use super::*;
+
+    fn store(points: &[(f64, f64)], way: &[usize]) -> (Store, Id, Vec<Id>) {
+        let mut s = Store::new();
+        let ids: Vec<Id> = points.iter().map(|&(x, y)| s.add_node(x * 1e-5, y * 1e-5, Tags::new())).collect();
+        let w = s.start_way(ids[way[0]], ids[way[1]]);
+        for &i in &way[2..] {
+            s.append_to_way(w, ids[i]);
+        }
+        (s, w, ids)
+    }
+
+    #[test]
+    fn square_refuses_to_collapse_a_finely_drawn_curve() {
+        // A flat side and a half circle in 16 steps.
+        let points: Vec<(f64, f64)> = (0..=16).map(|i| (std::f64::consts::PI * i as f64 / 16.0).sin_cos()).map(|(y, x)| (100.0 * x, 100.0 * y)).collect();
+        let mut way: Vec<usize> = (0..points.len()).collect();
+        way.push(0);
+        let (mut s, w, _) = store(&points, &way);
+        let before = s.cur.ways[&w].nodes.clone();
+        assert_eq!(s.square_blocked(w, None), Some(SquareBlock::NotSquarish));
+        assert!(s.square(w, None).is_err());
+        assert_eq!(s.cur.ways[&w].nodes, before);
+    }
+
+    #[test]
+    fn square_leaves_no_repeat_where_a_spur_was() {
+        // Out along a road, on to a tip nearly in line, and back.
+        let (mut s, w, ids) = store(&[(0.0, 0.0), (100.0, 0.0), (102.0, 100.0)], &[0, 1, 2, 1]);
+        s.square(w, None).unwrap();
+        assert_eq!(s.cur.ways[&w].nodes, [ids[0], ids[1]]);
+        assert!(!s.cur.nodes.contains_key(&ids[2]));
+    }
+}
+
+#[cfg(test)]
+mod square_triangle_tests {
+    use super::*;
+
+    #[test]
+    fn a_triangle_with_no_corner_to_square_says_so() {
+        // Its corners are about 16, 156 and 8 degrees: none near a right angle.
+        let mut g = Graph::default();
+        for (id, lon, lat) in [(2, -2.4496737, 52.6801002), (3, -2.4496796, 52.6802176), (4, -2.4498208, 52.6804020)] {
+            g.put(Entity::Node(Node { id, version: 1, lon, lat, tags: Tags::new() }));
+        }
+        g.put(Entity::Way(Way { id: 2, version: 1, nodes: vec![2, 4, 3, 2], tags: Tags::new() }));
+        let mut s = Store::new();
+        s.merge_loaded(g);
+        assert_eq!(s.square_blocked(2, None), Some(SquareBlock::NotSquarish));
+        assert!(s.square(2, None).is_err());
+        assert!(s.undo.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod square_spike_tests {
+    use super::*;
+    #[test]
+    fn a_sharp_corner_is_not_put_on_its_neighbour() {
+        let mut g = Graph::default();
+        for (i, (x, y)) in [(0.0, -20.0), (0.0, 0.0), (30.0, 0.0), (10.0, 2.0), (10.0, 30.0)].into_iter().enumerate() {
+            let (lon, lat) = unproject([-272700.0 + x, 6930000.0 + y]);
+            g.put(Entity::Node(Node { id: i as Id + 1, version: 1, lon, lat, tags: Tags::new() }));
+        }
+        g.put(Entity::Way(Way { id: 9, version: 1, nodes: vec![1, 2, 3, 4, 5], tags: Tags::new() }));
+        let mut s = Store::new();
+        s.merge_loaded(g);
+        let _ = s.square(9, Some(3));
+        let gap = len(sub(s.point_of(3).unwrap(), s.point_of(4).unwrap()));
+        assert!(gap > 1.0, "nodes 3 and 4 are {gap} m apart");
+    }
+}
+
+#[cfg(test)]
+mod square_again_tests {
+    use super::*;
+    #[test]
+    fn a_line_just_straightened_has_nothing_left_to_square() {
+        let mut g = Graph::default();
+        for (i, (x, y)) in [(0.0, 0.0), (11.3, 1.7), (23.9, 2.1)].into_iter().enumerate() {
+            let (lon, lat) = unproject([-272700.0 + x, 6930000.0 + y]);
+            g.put(Entity::Node(Node { id: i as Id + 1, version: 1, lon, lat, tags: Tags::new() }));
+        }
+        g.put(Entity::Way(Way { id: 9, version: 1, nodes: vec![1, 2, 3], tags: Tags::new() }));
+        let mut s = Store::new();
+        s.merge_loaded(g);
+        s.square(9, None).unwrap();
+        let before = s.point_of(2).unwrap();
+        let steps = s.undo.len();
+        let blocked = s.square_blocked(9, None);
+        let _ = s.square(9, None);
+        assert!(blocked.is_some(), "still offered; it moved the node {:e} m in {} more step", len(sub(s.point_of(2).unwrap(), before)), s.undo.len() - steps);
+    }
+}
+
+#[cfg(test)]
+mod square_marks_tests {
+    use super::*;
+
+    /// Way 9 over `pts` (metres), nodes 1 and up. Each of `shared` starts a road of its own too.
+    fn store(pts: &[[f64; 2]], closed: bool, shared: &[Id]) -> Store {
+        let mut g = Graph::default();
+        let mut put = |id: Id, p: [f64; 2]| {
+            let (lon, lat) = unproject([-272700.0 + p[0], 6930000.0 + p[1]]);
+            g.put(Entity::Node(Node { id, version: 1, lon, lat, tags: Tags::new() }));
+        };
+        let mut nodes: Vec<Id> = (1..=pts.len() as Id).collect();
+        for &id in &nodes {
+            put(id, pts[id as usize - 1]);
+            put(100 + id, [pts[id as usize - 1][0] + 90.0, 90.0]);
+        }
+        if closed {
+            nodes.push(1);
+        }
+        g.put(Entity::Way(Way { id: 9, version: 1, nodes, tags: Tags::new() }));
+        for &id in shared {
+            g.put(Entity::Way(Way { id: 200 + id, version: 1, nodes: vec![id, 100 + id], tags: Tags::new() }));
+        }
+        let mut s = Store::new();
+        s.merge_loaded(g);
+        s
+    }
+
+    #[test]
+    fn a_spike_where_another_road_starts_is_not_put_on_its_neighbour() {
+        let mut s = store(&[[0.0, -20.0], [0.0, 0.0], [30.0, 0.0], [10.0, 2.0], [10.0, 30.0]], false, &[3]);
+        let _ = s.square(9, None);
+        let gap = len(sub(s.point_of(3).unwrap(), s.point_of(4).unwrap()));
+        assert!(gap > 1.0, "nodes 3 and 4 were 20 m apart, now {gap}");
+    }
+
+    #[test]
+    fn a_finely_drawn_circle_with_three_roads_is_greyed() {
+        let ring: Vec<[f64; 2]> = (0..32).map(|i| f64::from(i) * std::f64::consts::TAU / 32.0).map(|a| [20.0 * a.cos(), 20.0 * a.sin()]).collect();
+        assert!(store(&ring, true, &[1, 11]).square_blocked(9, None).is_some());
+        let mut s = store(&ring, true, &[1, 11, 21]);
+        let blocked = s.square_blocked(9, None);
+        let done = s.square(9, None);
+        assert!(blocked.is_some(), "offered, answered {done:?}, and made {} steps", s.undo.len());
+    }
+
+    #[test]
+    fn a_thin_triangle_is_square_after_one_press() {
+        let mut s = store(&[[0.0, 0.0], [18.224, -3.005], [19.575, 0.394]], true, &[]);
+        s.square(9, None).unwrap();
+        let before: Vec<_> = (1..4).map(|n| s.point_of(n).unwrap()).collect();
+        let again = s.square(9, None);
+        let moved = (1..4).map(|n| len(sub(s.point_of(n).unwrap(), before[n as usize - 1]))).fold(0.0, f64::max);
+        assert!(moved < 0.01, "the second press ({again:?}) moved a corner {moved} m");
+    }
+
+    #[test]
+    fn a_building_with_a_point_on_a_side_is_square_after_one_press() {
+        let mut s = store(&[[0.0, 0.0], [6.0, 0.1], [12.0, 0.3], [12.4, 9.0], [0.2, 9.3]], true, &[2]);
+        s.square(9, None).unwrap();
+        let blocked = s.square_blocked(9, None);
+        let _ = s.square(9, None);
+        assert!(blocked.is_some() && s.undo.len() == 1, "still offered: {} steps", s.undo.len());
+    }
+
+    #[test]
+    fn a_sharp_tip_that_stays_is_not_squarish_on_its_own() {
+        let s = store(&[[0.0, 0.0], [20.0, 0.0], [2.0, 2.0], [12.0, 19.0]], false, &[2]);
+        assert_eq!(s.square_blocked(9, None), Some(SquareBlock::NotSquarish));
+    }
+
+    #[test]
+    fn a_square_corner_beside_a_sharp_tip_is_square_enough() {
+        let s = store(&[[0.0, 10.0], [0.0, 0.0], [20.0, 0.0], [2.0, 2.0]], false, &[3]);
+        assert_eq!(s.square_blocked(9, None), Some(SquareBlock::SquareEnough));
+    }
+
+    #[test]
+    fn squaring_that_would_fold_two_points_together_is_refused() {
+        // A sharp point on a building's side, whose tip has a road of its
+        // own: squaring would close its 1.9 m foot.
+        let pts = [[0.152, 0.109], [6.792, 9.111], [18.263, 1.841], [7.93, 10.654], [14.57, 19.656], [10.869, 22.201], [5.615, 15.163], [1.851, 18.05], [-7.568, 5.557]];
+        let mut s = store(&pts, true, &[1, 3, 5]);
+        assert_eq!(s.square_blocked(9, None), Some(SquareBlock::NotSquarish));
+        assert!(s.square(9, None).is_err());
+        assert!(s.undo.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod square_large_tests {
+    use super::*;
+
+    /// Way 9, closed, over `pts` (metres on the ground at latitude `lat`),
+    /// nodes 1 and up. Node 2 is an entrance and a path starts at node 3.
+    fn building(pts: &[[f64; 2]], lat: f64) -> Store {
+        let f = crate::geo::ground_factor(lat);
+        let y0 = project(0.0, lat)[1];
+        let mut g = Graph::default();
+        let mut put = |id: Id, p: [f64; 2], tags: Tags| {
+            let (lon, lat) = unproject([-272700.0 + p[0] / f, y0 + p[1] / f]);
+            g.put(Entity::Node(Node { id, version: 1, lon, lat, tags }));
+        };
+        for (i, p) in pts.iter().enumerate() {
+            let tags = if i == 1 { [("entrance".to_string(), "main".to_string())].into_iter().collect() } else { Tags::new() };
+            put(i as Id + 1, *p, tags);
+        }
+        put(100, [-20.0, -20.0], Tags::new());
+        let mut nodes: Vec<Id> = (1..=pts.len() as Id).collect();
+        nodes.push(1);
+        g.put(Entity::Way(Way { id: 9, version: 1, nodes, tags: Tags::new() }));
+        g.put(Entity::Way(Way { id: 10, version: 1, nodes: vec![3, 100], tags: Tags::new() }));
+        let mut s = Store::new();
+        s.merge_loaded(g);
+        s
+    }
+
+    #[test]
+    fn a_large_building_with_points_on_a_side_is_square_after_one_press() {
+        for lat in [0.0, 30.0, 52.7, 70.0] {
+            for width in [12.0, 40.0, 80.0, 100.0, 200.0, 400.0, 1000.0] {
+                let k = width / 100.0;
+                let mut s = building(&[[0.0, 0.0], [33.0 * k, 0.2 * k], [66.0 * k, 0.5 * k], [100.0 * k, 0.8 * k], [100.9 * k, 60.0 * k], [0.4 * k, 60.5 * k]], lat);
+                s.square(9, None).unwrap();
+                assert_eq!(s.square_blocked(9, None), Some(SquareBlock::SquareEnough), "{width} m at {lat}");
+            }
+        }
+    }
+
+    /// Corners within the limit for square already: only the point off its
+    /// side moves.
+    #[test]
+    fn tidying_a_side_leaves_square_corners_where_they_are() {
+        let mut s = building(&[[0.0, 0.0], [500.0, 1.0], [1000.0, 0.0], [1000.02, 600.0], [0.0, 600.0]], 52.7);
+        let corners: Vec<_> = [1, 3, 4, 5].iter().map(|&n| s.point_of(n).unwrap()).collect();
+        s.square(9, None).unwrap();
+        for (n, was) in [1, 3, 4, 5].into_iter().zip(corners) {
+            assert!(len(sub(s.point_of(n).unwrap(), was)) < 1e-6, "corner {n} moved");
+        }
+        assert_eq!(s.square_blocked(9, None), Some(SquareBlock::SquareEnough));
     }
 }

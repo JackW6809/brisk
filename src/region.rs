@@ -1,95 +1,49 @@
-//! A rough "which country is this" for the few things iD decides by
-//! country: regional presets (a preset's locationSet) and whether speed
-//! limits are in mph. iD uses country-coder's borders; Brisk only knows the
-//! two mph countries it is likely to be used in, drawn coarsely (good to a
-//! few km near borders and coasts). Everywhere else is "elsewhere".
+//! A "which country is this" for the few things iD decides by country:
+//! regional presets (a preset's locationSet) and whether speed limits are in
+//! mph. The borders are country-coder's, the ones iD uses, but only for the
+//! two mph countries Brisk is likely to be used in: the United States (the
+//! contiguous states, Alaska and Hawaii) and the United Kingdom with the Isle
+//! of Man. Anywhere outside them is "elsewhere".
 
-/// Coarse outline of Great Britain with the Isle of Man (lon, lat). It runs
-/// through the Irish Sea and the Channel, so Ireland and France stay out.
-const GREAT_BRITAIN: &[(f64, f64)] = &[
-    (-6.6, 49.8),
-    (-2.0, 50.2),
-    (0.5, 50.6),
-    (1.45, 51.0),
-    (2.0, 51.5),
-    (1.9, 53.0),
-    (0.5, 54.5),
-    (-1.0, 56.0),
-    (-1.5, 57.5),
-    (-1.5, 59.0),
-    (-0.5, 60.9),
-    (-2.0, 61.0),
-    (-6.0, 59.5),
-    (-8.8, 58.0),
-    (-7.8, 56.5),
-    (-6.4, 55.9),
-    (-6.2, 55.6),
-    (-5.85, 55.3),
-    (-5.3, 54.8),
-    (-5.0, 54.4),
-    (-5.2, 53.6),
-    (-5.0, 53.2),
-    (-5.5, 52.0),
-    (-5.8, 51.6),
-];
+use crate::region_borders::BORDERS;
 
-/// Coarse outline of Northern Ireland, along the border with Ireland.
-const NORTHERN_IRELAND: &[(f64, f64)] = &[
-    (-8.18, 54.47),
-    (-7.6, 54.12),
-    (-7.0, 54.2),
-    (-6.6, 54.05),
-    (-6.27, 54.1),
-    (-5.43, 54.2),
-    (-5.4, 54.7),
-    (-5.9, 55.3),
-    (-6.9, 55.3),
-    (-7.25, 55.07),
-    (-7.55, 54.75),
-    (-8.1, 54.65),
-];
+/// One ring of a country's border, with the box around it.
+pub(crate) struct Border {
+    country: &'static str,
+    /// West, south, east, north.
+    bounds: [f64; 4],
+    ring: &'static [(f64, f64)],
+}
 
-/// Coarse outline of the contiguous United States.
-const US_48: &[(f64, f64)] = &[
-    (-123.0, 49.0),
-    (-95.15, 49.0),
-    (-89.6, 48.0),
-    (-84.6, 46.5),
-    (-82.4, 43.0),
-    (-83.1, 42.0),
-    (-79.0, 42.6),
-    (-79.0, 43.4),
-    (-76.3, 44.2),
-    (-74.7, 45.0),
-    (-71.5, 45.0),
-    (-70.0, 46.7),
-    (-69.2, 47.45),
-    (-67.8, 47.1),
-    (-67.8, 45.7),
-    (-66.9, 44.8),
-    (-66.0, 44.0),
-    (-69.0, 41.0),
-    (-75.0, 35.0),
-    (-79.5, 30.0),
-    (-79.8, 25.0),
-    (-80.0, 24.3),
-    (-82.0, 24.3),
-    (-84.0, 29.0),
-    (-90.0, 28.5),
-    (-97.2, 25.9),
-    (-99.5, 27.5),
-    (-101.4, 29.8),
-    (-104.5, 29.6),
-    (-106.5, 31.8),
-    (-108.2, 31.33),
-    (-111.1, 31.33),
-    (-114.8, 32.5),
-    (-117.1, 32.53),
-    (-118.5, 33.0),
-    (-125.0, 40.0),
-    (-124.8, 48.4),
-    (-123.2, 48.25),
-];
+impl Border {
+    pub(crate) const fn new(country: &'static str, ring: &'static [(f64, f64)]) -> Border {
+        let mut bounds = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+        let mut i = 0;
+        while i < ring.len() {
+            let (x, y) = ring[i];
+            if x < bounds[0] {
+                bounds[0] = x;
+            }
+            if y < bounds[1] {
+                bounds[1] = y;
+            }
+            if x > bounds[2] {
+                bounds[2] = x;
+            }
+            if y > bounds[3] {
+                bounds[3] = y;
+            }
+            i += 1;
+        }
+        Border { country, bounds, ring }
+    }
+
+    fn holds(&self, lon: f64, lat: f64) -> bool {
+        // The box first: this runs every frame, and most points are far away.
+        let [west, south, east, north] = self.bounds;
+        (west..=east).contains(&lon) && (south..=north).contains(&lat) && inside(self.ring, lon, lat)
+    }
+}
 
 fn inside(poly: &[(f64, f64)], lon: f64, lat: f64) -> bool {
     let mut odd = false;
@@ -108,15 +62,7 @@ fn inside(poly: &[(f64, f64)], lon: f64, lat: f64) -> bool {
 /// The ISO 3166 code (lower case) of the country at this point, for the
 /// countries Brisk knows; None elsewhere.
 pub fn country_at(lon: f64, lat: f64) -> Option<&'static str> {
-    if inside(GREAT_BRITAIN, lon, lat) || inside(NORTHERN_IRELAND, lon, lat) {
-        return Some("gb");
-    }
-    let alaska = (-170.0..=-141.0).contains(&lon) && (51.0..=72.0).contains(&lat);
-    let hawaii = (-161.0..=-154.0).contains(&lon) && (18.5..=22.5).contains(&lat);
-    if inside(US_48, lon, lat) || alaska || hawaii {
-        return Some("us");
-    }
-    None
+    BORDERS.iter().find(|b| b.holds(lon, lat)).map(|b| b.country)
 }
 
 /// The regions (country codes and Wikidata ids, lower case) a country is
@@ -181,5 +127,151 @@ mod tests {
         assert!(location_allows(&v(&["q46"]), &[], Some("gb")));
         // iD's templates are nowhere.
         assert!(!location_allows(&v(&["planet"]), &v(&["planet"]), Some("gb")));
+    }
+}
+
+#[cfg(test)]
+mod outline_tests {
+    use super::*;
+
+    /// Towns on both sides of the borders, and on the coasts the outlines follow.
+    #[test]
+    fn towns_are_in_their_own_country() {
+        let towns: &[(&str, f64, f64, Option<&str>)] = &[
+            ("McAllen", -98.230, 26.203, Some("us")),
+            ("Reynosa", -98.280, 26.075, None),
+            ("Edinburg", -98.163, 26.302, Some("us")),
+            ("Harlingen", -97.696, 26.191, Some("us")),
+            ("Brownsville", -97.497, 25.902, Some("us")),
+            ("Matamoros", -97.504, 25.869, None),
+            ("Rio Grande City", -98.820, 26.380, Some("us")),
+            ("Camargo", -98.834, 26.316, None),
+            ("Laredo", -99.507, 27.506, Some("us")),
+            ("Nuevo Laredo", -99.507, 27.476, None),
+            ("Eagle Pass", -100.499, 28.709, Some("us")),
+            ("Piedras Negras", -100.523, 28.700, None),
+            ("Del Rio", -100.896, 29.363, Some("us")),
+            ("Ciudad Acuna", -100.932, 29.317, None),
+            ("Presidio", -104.372, 29.561, Some("us")),
+            ("Ojinaga", -104.416, 29.545, None),
+            ("El Paso", -106.487, 31.759, Some("us")),
+            ("Ciudad Juarez", -106.487, 31.739, None),
+            ("Columbus NM", -107.638, 31.828, Some("us")),
+            ("Puerto Palomas", -107.636, 31.779, None),
+            ("Douglas", -109.545, 31.345, Some("us")),
+            ("Agua Prieta", -109.549, 31.325, None),
+            ("Nogales AZ", -110.934, 31.340, Some("us")),
+            ("Nogales Sonora", -110.942, 31.310, None),
+            ("Yuma", -114.624, 32.693, Some("us")),
+            ("San Luis Rio Colorado", -114.772, 32.456, None),
+            ("Calexico", -115.499, 32.679, Some("us")),
+            ("Mexicali", -115.468, 32.624, None),
+            ("Tecate", -116.626, 32.567, None),
+            ("San Ysidro", -117.043, 32.555, Some("us")),
+            ("Tijuana", -117.038, 32.533, None),
+            ("Santa Maria", -120.436, 34.953, Some("us")),
+            ("Lompoc", -120.458, 34.639, Some("us")),
+            ("San Luis Obispo", -120.660, 35.283, Some("us")),
+            ("Morro Bay", -120.850, 35.366, Some("us")),
+            ("Pismo Beach", -120.641, 35.143, Some("us")),
+            ("Monterey", -121.895, 36.600, Some("us")),
+            ("Los Angeles", -118.244, 34.052, Some("us")),
+            ("Neah Bay", -124.625, 48.368, Some("us")),
+            ("Port Angeles", -123.431, 48.118, Some("us")),
+            ("Friday Harbor", -123.017, 48.535, Some("us")),
+            ("Victoria", -123.366, 48.428, None),
+            ("Sidney BC", -123.399, 48.650, None),
+            ("International Falls", -93.411, 48.595, Some("us")),
+            ("Fort Frances", -93.400, 48.615, None),
+            ("Baudette", -94.600, 48.710, Some("us")),
+            ("Rainy River", -94.567, 48.722, None),
+            ("Grand Marais", -90.334, 47.750, Some("us")),
+            ("Thunder Bay", -89.247, 48.382, None),
+            ("Sault Ste. Marie MI", -84.345, 46.495, Some("us")),
+            ("Sault Ste. Marie ON", -84.333, 46.520, None),
+            ("Alpena", -83.433, 45.062, Some("us")),
+            ("Harbor Beach", -82.651, 43.845, Some("us")),
+            ("Port Huron", -82.430, 42.975, Some("us")),
+            ("Sarnia", -82.404, 42.975, None),
+            ("Wallaceburg", -82.388, 42.593, None),
+            ("Detroit", -83.046, 42.332, Some("us")),
+            ("Windsor", -83.036, 42.317, None),
+            ("Amherstburg", -83.108, 42.101, None),
+            ("Trenton MI", -83.178, 42.140, Some("us")),
+            ("Leamington", -82.600, 42.053, None),
+            ("Put-in-Bay", -82.820, 41.654, Some("us")),
+            ("Buffalo", -78.878, 42.886, Some("us")),
+            ("Fort Erie", -78.933, 42.906, None),
+            ("Niagara Falls NY", -79.040, 43.094, Some("us")),
+            ("Niagara Falls ON", -79.085, 43.090, None),
+            ("Toronto", -79.383, 43.653, None),
+            ("Kingston", -76.486, 44.231, None),
+            ("Clayton NY", -76.086, 44.240, Some("us")),
+            ("Gananoque", -76.163, 44.330, None),
+            ("Ogdensburg", -75.486, 44.694, Some("us")),
+            ("Prescott", -75.518, 44.713, None),
+            ("Massena", -74.892, 44.928, Some("us")),
+            ("Cornwall", -74.730, 45.022, None),
+            ("Sherbrooke", -71.892, 45.400, None),
+            ("Lac-Megantic", -70.884, 45.578, None),
+            ("Jackman", -70.254, 45.624, Some("us")),
+            ("Fort Kent", -68.589, 47.252, Some("us")),
+            ("Clair", -68.600, 47.263, None),
+            ("Madawaska", -68.332, 47.356, Some("us")),
+            ("Edmundston", -68.325, 47.373, None),
+            ("Grand Falls", -67.740, 47.047, None),
+            ("Houlton", -67.840, 46.126, Some("us")),
+            ("Calais", -67.278, 45.184, Some("us")),
+            ("St. Stephen", -67.277, 45.200, None),
+            ("Eastport", -66.990, 44.906, Some("us")),
+            ("Grand Manan", -66.800, 44.700, None),
+            ("Moncton", -64.778, 46.088, None),
+            ("Skagway", -135.314, 59.458, Some("us")),
+            ("Haines", -135.445, 59.236, Some("us")),
+            ("Juneau", -134.420, 58.302, Some("us")),
+            ("Sitka", -135.330, 57.053, Some("us")),
+            ("Ketchikan", -131.646, 55.342, Some("us")),
+            ("Yakutat", -139.727, 59.547, Some("us")),
+            ("Hyder", -130.025, 55.917, Some("us")),
+            ("Stewart", -129.990, 55.937, None),
+            ("Prince Rupert", -130.320, 54.315, None),
+            ("Atlin", -133.690, 59.578, None),
+            ("Kilkeel", -5.997, 54.060, Some("gb")),
+            ("Annalong", -5.897, 54.108, Some("gb")),
+            ("Warrenpoint", -6.249, 54.099, Some("gb")),
+            ("Omeath", -6.260, 54.088, None),
+            ("Carlingford", -6.187, 54.042, None),
+            ("Newry", -6.340, 54.176, Some("gb")),
+            ("Dundalk", -6.402, 54.004, None),
+            ("Crossmaglen", -6.608, 54.077, Some("gb")),
+            ("Castleblayney", -6.737, 54.120, None),
+            ("Keady", -6.702, 54.251, Some("gb")),
+            ("Monaghan", -6.968, 54.249, None),
+            ("Emyvale", -6.959, 54.339, None),
+            ("Aughnacloy", -6.977, 54.415, Some("gb")),
+            ("Rosslea", -7.175, 54.242, Some("gb")),
+            ("Clones", -7.232, 54.180, None),
+            ("Newtownbutler", -7.360, 54.190, Some("gb")),
+            ("Belturbet", -7.447, 54.102, None),
+            ("Belcoo", -7.869, 54.298, Some("gb")),
+            ("Blacklion", -7.877, 54.290, None),
+            ("Belleek", -8.090, 54.478, Some("gb")),
+            ("Ballyshannon", -8.190, 54.501, None),
+            ("Castlederg", -7.595, 54.708, Some("gb")),
+            ("Strabane", -7.465, 54.827, Some("gb")),
+            ("Lifford", -7.482, 54.834, None),
+            ("Derry", -7.310, 54.997, Some("gb")),
+            ("Muff", -7.270, 55.070, None),
+            ("Greencastle", -6.983, 55.204, None),
+            ("Port Charlotte", -6.378, 55.740, Some("gb")),
+            ("Portnahaven", -6.507, 55.680, Some("gb")),
+            ("Port Ellen", -6.190, 55.630, Some("gb")),
+            ("Bristol", -2.588, 51.455, Some("gb")),
+            ("Shrewsbury", -2.754, 52.708, Some("gb")),
+            ("Penzance", -5.537, 50.119, Some("gb")),
+            ("Lerwick", -1.145, 60.155, Some("gb")),
+        ];
+        let wrong: Vec<_> = towns.iter().filter(|t| country_at(t.1, t.2) != t.3).map(|t| t.0).collect();
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 }

@@ -1,13 +1,18 @@
 //! Keeps unsaved edits across a crash or quit, as iD does. While there
 //! are edits to save, they are written to ~/.config/brisk/edits-<server>.json
-//! (mode 600) once each change settles, and when Brisk closes. The next
-//! time that server is opened, Brisk offers to restore them.
+//! (mode 600) once each change settles, and when Brisk closes (the window's
+//! button or Quit). The next time that server is opened, Brisk offers to
+//! restore them.
 //!
 //! The file holds the undo and redo steps and the server's copy of each
 //! entity they touch (with the nodes of touched ways), so restored edits
 //! save and undo as before. Save's usual check then merges anything changed
 //! on the server since. The file goes once there is nothing left to save:
 //! after a save, after Clear, after undoing everything, or on Discard.
+//!
+//! Only a file this copy of Brisk wrote or restored is removed or written
+//! over. If another copy has its own there, this one's edits are kept beside
+//! it, in a file named `.other-copy-…`, until the usual name is free.
 //!
 //! Some servers' ids are only good for one run, so such a server's file
 //! also keeps the server's id of each entity (see `backend::ExternalIds`),
@@ -17,6 +22,7 @@
 //! them).
 
 use super::*;
+use crate::osm::api::MAYBE_SAVED;
 use crate::osm::backend::ExternalIds;
 use crate::osm::Edit;
 use serde::{Deserialize, Serialize};
@@ -57,6 +63,16 @@ pub struct EditsFile {
     /// The notes kept with deletions (`Store::delete_notes`).
     #[serde(default)]
     pub delete_notes: Vec<(ERef, String)>,
+    /// The new node standing in for each node the server has deleted
+    /// (`Store::gone`). A server with ids of its own never has any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gone: Vec<(Id, Node)>,
+    /// Such nodes that came back (`Store::returned`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub returned: Vec<(Id, Node)>,
+    /// Why these edits may be on the server already, if they may.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maybe_saved: Option<String>,
     /// A server's own ids for the entities read from it, under the key
     /// its [`ExternalIds`] name (and anything else a build adds).
     #[serde(flatten)]
@@ -172,6 +188,9 @@ impl EditsFile {
             undo,
             redo,
             delete_notes,
+            gone: store.gone.iter().map(|(id, n)| (*id, n.clone())).collect(),
+            returned: store.returned.iter().map(|(id, n)| (*id, n.clone())).collect(),
+            maybe_saved: None,
             ext,
         }
     }
@@ -206,6 +225,12 @@ impl EditsFile {
                 .filter_map(|(r, n)| Some((ERef { id: f(r.kind, r.id).ok()?, ..r }, n)))
                 .collect();
             for edit in self.undo.iter_mut().chain(&mut self.redo) {
+                for (from, to) in &mut edit.joined {
+                    (*from, *to) = (f(Kind::Way, *from)?, f(Kind::Way, *to)?);
+                }
+                for r in &mut edit.kept {
+                    r.id = f(r.kind, r.id)?;
+                }
                 for (r, before, after) in &mut edit.changes {
                     r.id = f(r.kind, r.id)?;
                     for e in [before, after].into_iter().flatten() {
@@ -214,6 +239,11 @@ impl EditsFile {
                 }
             }
         }
+        store.gone = self.gone.into_iter().collect();
+        store.returned = self.returned.into_iter().collect();
+        // A node that loaded before you pressed Restore is on the server.
+        let loaded: Vec<Id> = store.gone.keys().filter(|id| store.base.nodes.contains_key(id)).copied().collect();
+        store.back_on_server(loaded);
         store.restore_edits(self.base, self.undo, self.redo, self.next_id);
         store.delete_notes = self.delete_notes.into_iter().collect();
         Ok(())
@@ -271,6 +301,38 @@ pub fn set_aside_unreadable(path: &Path) -> Option<PathBuf> {
     }
 }
 
+type Digest = [u8; 32];
+
+/// What the file at `path` holds, to tell whether it has been written since.
+fn digest(path: &Path) -> Option<Digest> {
+    use sha2::{Digest as _, Sha256};
+    Some(Sha256::digest(std::fs::read(path).ok()?).into())
+}
+
+/// A second name beside `path`, for a copy of Brisk that finds another's
+/// file there. No later run uses it again.
+fn spare_path(path: &Path) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    path.with_file_name(format!("{stem}.other-copy-{}-{}.json", crate::datefmt::now(), std::process::id()))
+}
+
+/// Waits until `deadline` for the answer to the upload under way (of data
+/// generation `gen`), on quitting: the server may well finish it, and its
+/// edits mustn't be offered again. Returns how it went, or `None` if no
+/// answer came.
+pub(super) fn wait_for_upload(rx: &std::sync::mpsc::Receiver<Msg>, gen: u64, deadline: Instant) -> Option<Result<(), String>> {
+    while let Ok(m) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        match m {
+            Msg::Uploaded { gen: g, result } if g == gen => return Some(result.map(drop)),
+            Msg::BackendSaved { gen: g, result } if g == gen => return Some(result.map(drop)),
+            // The server had newer copies, so nothing was sent.
+            Msg::Remote { gen: g, .. } if g == gen => return Some(Err("the server had newer copies, so nothing was sent".into())),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Removes the file; true once it is gone (or was never there).
 fn remove(path: &Path) -> bool {
     match std::fs::remove_file(path) {
@@ -294,6 +356,12 @@ fn ago(secs: i64) -> String {
     format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
 }
 
+/// What is kept while an upload is under way: Brisk may not last to hear
+/// how it went.
+pub(super) fn unanswered() -> String {
+    format!("Brisk closed before the server had answered the last upload. {MAYBE_SAVED}: check the map before you upload them again.")
+}
+
 /// The app's side: which server's file this is, what was last written,
 /// and an offer to restore.
 pub(crate) struct KeptEdits {
@@ -309,24 +377,167 @@ pub(crate) struct KeptEdits {
     seen: Option<(u64, usize, usize)>,
     changed_at: Instant,
     done: Option<(u64, usize, usize)>,
-    /// Whether the file was written in this run.
-    on_disk: bool,
+    /// The file as this copy last wrote or restored it: another copy of
+    /// Brisk may have written it since.
+    mine: Option<Digest>,
+    /// The file as it was when `offer` was read.
+    offered: Option<Digest>,
+    /// Where this copy's edits are while the file is another copy's.
+    spare: Option<PathBuf>,
     /// Why the last Restore failed, shown in the offer.
     restore_error: Option<String>,
+    /// Why the edits may be on the server already, kept in the file.
+    maybe_saved: Option<String>,
+    /// Whether an upload is under way, and whether it was at the last write.
+    under_way: bool,
+    written_under_way: bool,
 }
 
 impl KeptEdits {
     pub(super) fn new(on: bool) -> Self {
-        KeptEdits { on, server: None, path: None, offer: None, seen: None, changed_at: Instant::now(), done: None, on_disk: false, restore_error: None }
+        KeptEdits { on, server: None, path: None, offer: None, seen: None, changed_at: Instant::now(), done: None, mine: None, offered: None, spare: None, restore_error: None, maybe_saved: None, under_way: false, written_under_way: false }
     }
 
-    /// The store was cleared (after an upload): its revision starts again,
-    /// so a later edit state can look the same as the one last written,
-    /// which would leave the old file and skip writing the new edits.
-    pub(super) fn store_cleared(&mut self) {
+    /// Whether the file at the usual name is as this copy left it.
+    fn owns(&self, path: &Path) -> bool {
+        self.mine.is_some() && digest(path) == self.mine
+    }
+
+    /// Removes this copy's files. False if one couldn't be removed.
+    fn remove_mine(&mut self) -> bool {
+        let mut gone = true;
+        if let Some(p) = self.path.as_deref().filter(|p| self.owns(p)) {
+            if remove(p) {
+                self.mine = None;
+            } else {
+                gone = false;
+            }
+        }
+        if let Some(p) = &self.spare {
+            if remove(p) {
+                self.spare = None;
+            } else {
+                gone = false;
+            }
+        }
+        gone
+    }
+
+    /// The edits are on the server now: the file goes at once, so a quit
+    /// before the next look can't leave them to be offered (and created)
+    /// again. If it can't be removed, the next look tries again.
+    pub(super) fn uploaded(&mut self) {
+        self.remove_mine();
+        self.maybe_saved = None;
+        self.under_way = false;
         self.seen = None;
         self.done = None;
     }
+
+    /// An upload of the edits in `store` failed. Only a failure that may
+    /// have saved them is kept: any other leaves an earlier such warning as
+    /// true as it was.
+    pub(super) fn upload_failed(&mut self, why: &str, store: &mut Store) {
+        if why.contains(MAYBE_SAVED) {
+            // Nothing is edited during an upload: these are what was sent.
+            store.undo.iter_mut().for_each(|e| e.sent = true);
+            self.maybe_saved = Some(format!("The last upload failed: {why}"));
+            self.done = None;
+        }
+    }
+
+    /// Writes or removes the file once the edits have settled, or at once
+    /// when Brisk is `closing`.
+    fn save(&mut self, store: &Store, server: &Server, ids: Option<&dyn ExternalIds>, now: Instant, closing: bool) -> Saved {
+        let mut out = Saved::default();
+        // Nothing is written over while the last run's edits are on offer.
+        let Some(path) = self.path.clone().filter(|_| self.offer.is_none()) else { return out };
+        // The warning is about the marked steps: once a new edit or a merge
+        // has dropped the last of them, it goes.
+        if !store.undo.iter().chain(&store.redo).any(|e| e.sent) {
+            self.maybe_saved = None;
+        }
+        // Only edits count, not data loading in: that would restart the wait
+        // for as long as the map loads.
+        let key = (store.edits, store.undo.len(), store.redo.len());
+        if self.seen != Some(key) {
+            self.seen = Some(key);
+            self.changed_at = now;
+        }
+        // Closing looks again even when nothing changed: the file may be
+        // gone, or another copy's. An upload starting or ending changes what
+        // the file says, so that can't wait either.
+        if !closing && self.under_way == self.written_under_way {
+            if self.done == Some(key) {
+                return out;
+            }
+            if now.saturating_duration_since(self.changed_at) < SETTLE {
+                out.again = Some(SETTLE);
+                return out;
+            }
+        }
+        self.written_under_way = self.under_way;
+        let ok = if store.has_changes() {
+            let mut f = EditsFile::from_store(store, server, ids, crate::datefmt::now());
+            f.maybe_saved = self.maybe_saved.clone();
+            // Brisk may not last to hear how the upload went. Its advice
+            // covers an earlier upload's too.
+            if self.under_way {
+                f.maybe_saved = Some(unanswered());
+                f.undo.iter_mut().for_each(|e| e.sent = true);
+            }
+            // Another copy's file is left as it is.
+            let shared = !path.exists() || self.owns(&path);
+            let to = match &self.spare {
+                _ if shared => path.clone(),
+                Some(p) => p.clone(),
+                None => spare_path(&path),
+            };
+            match write(&to, &f) {
+                Ok(()) if shared => {
+                    self.mine = digest(&to);
+                    // The usual name is free again: one file is enough.
+                    if let Some(p) = self.spare.take() {
+                        remove(&p);
+                    }
+                    true
+                }
+                Ok(()) => {
+                    if self.spare.is_none() {
+                        out.moved = Some(to.clone());
+                    }
+                    self.spare = Some(to);
+                    true
+                }
+                Err(e) => {
+                    eprintln!("couldn't save unsaved edits: {e}");
+                    false
+                }
+            }
+        } else {
+            self.remove_mine()
+        };
+        if ok {
+            self.done = Some(key);
+        } else {
+            // Not marked done: tried again after a while (the disk may have
+            // been full), and again on quit.
+            self.done = None;
+            self.changed_at = now + RETRY.saturating_sub(SETTLE);
+            out.again = Some(RETRY);
+        }
+        out
+    }
+}
+
+/// What [`KeptEdits::save`] asks of the app.
+#[derive(Default)]
+struct Saved {
+    /// When to look again.
+    again: Option<std::time::Duration>,
+    /// Another copy of Brisk has the usual file: where the edits went,
+    /// the first time.
+    moved: Option<PathBuf>,
 }
 
 impl App {
@@ -338,65 +549,51 @@ impl App {
         }
         if self.kept.server != Some(self.server) {
             // A switch needs no unsaved edits, so the last server's file goes.
-            if let (true, Some(p)) = (self.kept.on_disk, &self.kept.path) {
-                remove(p);
-            }
+            self.kept.remove_mine();
             let server = self.server_info();
             let path = if !server.supports(crate::osm::backend::Feature::EditTools) { None } else { crate::config_file(&file_name(server)) };
             // Kept for you to recover, not removed below as "no edits".
             let aside = path.as_deref().and_then(set_aside_unreadable);
+            let offered = path.as_deref().and_then(digest);
             let offer = path.as_deref().and_then(|p| read(p, server));
             if let Some(to) = aside {
                 self.status = format!("Unsaved edits from another version of Brisk couldn't be read: kept in {}", to.display());
             }
-            self.kept = KeptEdits { server: Some(self.server), path, offer, ..KeptEdits::new(true) };
+            self.kept = KeptEdits { server: Some(self.server), path, offer, offered, ..KeptEdits::new(true) };
         }
         if self.kept.offer.is_some() {
             self.restore_offer(ctx);
             return;
         }
-        let Some(path) = self.kept.path.clone() else { return };
-        let closing = ctx.input(|i| i.viewport().close_requested());
+        if let Some(again) = self.write_kept(false) {
+            ctx.request_repaint_after(again);
+        }
+    }
+
+    /// An upload or a plugin's save has started: the file says so at once.
+    pub(super) fn upload_started(&mut self) {
+        self.uploading = true;
+        self.write_kept(false);
+    }
+
+    /// Writes or removes the file (see [`KeptEdits::save`]). It needs no
+    /// frame, as Quit runs none. Returns when to look again.
+    pub(super) fn write_kept(&mut self, closing: bool) -> Option<std::time::Duration> {
+        // A server picked this frame isn't the one the file belongs to yet.
+        if self.kept.server != Some(self.server) {
+            return None;
+        }
+        self.kept.under_way = self.uploading;
         let store = self.original.as_ref().unwrap_or(&self.store);
-        let key = (store.revision, store.undo.len(), store.redo.len());
-        if self.kept.seen != Some(key) {
-            self.kept.seen = Some(key);
-            self.kept.changed_at = Instant::now();
+        let ids = self.api.backend.as_ref().and_then(|c| c.external_ids());
+        let server = self.server_info().clone();
+        let saved = self.kept.save(store, &server, ids.as_deref(), Instant::now(), closing);
+        if let Some(to) = saved.moved {
+            self.status = format!("Another copy of Brisk has unsaved edits on this server: yours are kept in {}", to.display());
+            // Closing shows no status line.
+            eprintln!("{}", self.status);
         }
-        if self.kept.done == Some(key) {
-            return;
-        }
-        if !closing && self.kept.changed_at.elapsed() < SETTLE {
-            ctx.request_repaint_after(SETTLE);
-            return;
-        }
-        if store.has_changes() {
-            let ids = self.api.backend.as_ref().and_then(|c| c.external_ids());
-            let f = EditsFile::from_store(store, self.server_info(), ids.as_deref(), crate::datefmt::now());
-            match write(&path, &f) {
-                Ok(()) => {
-                    self.kept.on_disk = true;
-                    self.kept.done = Some(key);
-                }
-                Err(e) => {
-                    // Not marked done: tried again after a while (the disk
-                    // may have been full), and again on quit.
-                    eprintln!("couldn't save unsaved edits: {e}");
-                    self.kept.changed_at = Instant::now() + RETRY.saturating_sub(SETTLE);
-                    ctx.request_repaint_after(RETRY);
-                }
-            }
-        } else if self.kept.on_disk || path.exists() {
-            if remove(&path) {
-                self.kept.done = Some(key);
-                self.kept.on_disk = false;
-            } else {
-                // Left for now, so it isn't offered again next launch:
-                // tried again after a while, and again on quit.
-                self.kept.changed_at = Instant::now() + RETRY.saturating_sub(SETTLE);
-                ctx.request_repaint_after(RETRY);
-            }
-        }
+        saved.again
     }
 
     /// iD's "You have unsaved changes from a previous editing session".
@@ -414,6 +611,10 @@ impl App {
                 f.server_name,
                 if steps == 1 { "" } else { "s" }
             ));
+            if let Some(text) = &f.maybe_saved {
+                ui.add_space(6.0);
+                ui.colored_label(ui.visuals().warn_fg_color, text);
+            }
             if let Some(e) = &self.kept.restore_error {
                 ui.add_space(6.0);
                 ui.colored_label(ui.visuals().error_fg_color, format!("Couldn't restore them: {e}"));
@@ -437,12 +638,12 @@ impl App {
                 // Leave the file alone for the rest of this run.
                 self.kept.offer = None;
                 self.kept.path = None;
-                self.kept.on_disk = false;
                 self.status = "Your last session's edits are kept on disk and will be offered again next time".into();
             }
             Some(Choice::Discard) => {
                 self.kept.offer = None;
-                if let Some(p) = &self.kept.path {
+                // Not if another copy has written there since the offer.
+                if let Some(p) = self.kept.path.as_deref().filter(|p| digest(p) == self.kept.offered) {
                     remove(p);
                 }
                 self.status = "Discarded the edits from your last session".into();
@@ -455,7 +656,7 @@ impl App {
         let Some(f) = self.kept.offer.take() else { return };
         // Put back on the store with the edits, not a before-edits view.
         if let Some(real) = self.original.take() {
-            self.store = real;
+            self.swap_store(real);
         }
         self.finish_move(false);
         let steps = f.undo.len();
@@ -472,7 +673,9 @@ impl App {
                 self.after_history();
                 self.status = format!("Restored {steps} edit step{} from your last session", if steps == 1 { "" } else { "s" });
                 // Written again under this run's ids once it settles.
-                self.kept.on_disk = true;
+                self.kept.mine = self.kept.offered;
+                // Still said if these edits are offered once more.
+                self.kept.maybe_saved = f.maybe_saved;
             }
             // Offered again, with the reason: the file stays untouched until
             // a Restore works or the user picks Discard or Keep for later.
@@ -757,5 +960,706 @@ mod tests {
         assert_eq!(ago(60), "1 minute ago");
         assert_eq!(ago(7200), "2 hours ago");
         assert_eq!(ago(86_400 * 3), "3 days ago");
+    }
+}
+
+#[cfg(test)]
+mod exit_tests {
+    use super::*;
+    use crate::osm::model::Node;
+    use std::time::Duration;
+
+    fn server() -> Server {
+        Server { name: "Test".into(), url: "http://localhost:3000".into(), ..Default::default() }
+    }
+
+    fn node(id: Id) -> Graph {
+        let mut g = Graph::default();
+        g.nodes.insert(id, Node { id, version: 1, lon: id as f64 * 0.001, lat: 0.0, tags: Tags::new() });
+        g
+    }
+
+    fn loaded() -> Store {
+        let mut s = Store::new();
+        s.merge_loaded(node(1));
+        s
+    }
+
+    fn path(tag: &str) -> PathBuf {
+        crate::test_support::scratch_dir(tag).join("edits.json")
+    }
+
+    fn kept(path: &Path) -> KeptEdits {
+        KeptEdits { path: Some(path.into()), ..KeptEdits::new(true) }
+    }
+
+    fn save(k: &mut KeptEdits, s: &Store, now: Instant, closing: bool) -> Saved {
+        k.save(s, &server(), None, now, closing)
+    }
+
+    fn moved(dx: f64) -> Store {
+        let mut s = loaded();
+        s.move_node(1, dx, 0.0);
+        s
+    }
+
+    fn lon(path: &Path) -> f64 {
+        let mut s = Store::new();
+        on_disk(path).unwrap().restore_into(&mut s, None).unwrap();
+        s.cur.nodes[&1].lon
+    }
+
+    fn on_disk(path: &Path) -> Option<EditsFile> {
+        read(path, &server())
+    }
+
+    #[test]
+    fn closing_writes_an_edit_that_has_not_settled() {
+        let path = path("exit-now");
+        let mut k = kept(&path);
+        let mut s = loaded();
+        s.move_node(1, 0.5, 0.0);
+        save(&mut k, &s, Instant::now(), true);
+        assert_eq!(on_disk(&path).unwrap().undo.len(), 1);
+    }
+
+    #[test]
+    fn tiles_that_keep_loading_do_not_hold_up_the_write() {
+        let path = path("exit-tiles");
+        let mut k = kept(&path);
+        let mut s = loaded();
+        s.move_node(1, 0.5, 0.0);
+        let start = Instant::now();
+        for i in 0..7 {
+            s.merge_loaded(node(100 + i));
+            save(&mut k, &s, start + Duration::from_millis(500 * i as u64), false);
+        }
+        assert!(on_disk(&path).is_some());
+    }
+
+    #[test]
+    fn an_upload_removes_the_file_at_once() {
+        let path = path("exit-upload");
+        let mut k = kept(&path);
+        let mut s = moved(0.5);
+        save(&mut k, &s, Instant::now(), true);
+        assert!(path.exists());
+        s.clear();
+        k.uploaded();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn undoing_everything_removes_the_file() {
+        let path = path("exit-undo");
+        let mut k = kept(&path);
+        let mut s = moved(0.5);
+        save(&mut k, &s, Instant::now(), true);
+        s.undo();
+        save(&mut k, &s, Instant::now(), true);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_copy_with_no_edits_leaves_anothers_file_alone() {
+        let path = path("exit-two");
+        let (mut one, mut two) = (kept(&path), kept(&path));
+        save(&mut one, &moved(0.5), Instant::now(), true);
+        save(&mut two, &loaded(), Instant::now(), false);
+        save(&mut two, &loaded(), Instant::now() + SETTLE, false);
+        save(&mut two, &loaded(), Instant::now(), true);
+        two.uploaded();
+        assert_eq!(lon(&path), 0.5);
+    }
+
+    #[test]
+    fn closing_writes_again_if_the_file_has_gone() {
+        let path = path("exit-gone");
+        let mut k = kept(&path);
+        let s = moved(0.5);
+        save(&mut k, &s, Instant::now(), true);
+        std::fs::remove_file(&path).unwrap();
+        save(&mut k, &s, Instant::now(), true);
+        assert_eq!(lon(&path), 0.5);
+    }
+
+    #[test]
+    fn two_copies_with_edits_keep_both() {
+        let path = path("exit-both");
+        let (mut one, mut two) = (kept(&path), kept(&path));
+        let first = moved(0.5);
+        let mut second = moved(0.7);
+        save(&mut one, &first, Instant::now(), true);
+        let spare = save(&mut two, &second, Instant::now(), true).moved.expect("told where");
+        assert_eq!((lon(&path), lon(&spare)), (0.5, 0.7));
+        // Said once, and written to the same file from then on.
+        second.move_node(1, 0.8, 0.0);
+        assert!(save(&mut two, &second, Instant::now(), true).moved.is_none());
+        save(&mut one, &first, Instant::now(), true);
+        assert_eq!((lon(&path), lon(&spare)), (0.5, 0.8));
+        // The first copy uploads: the second takes the usual name.
+        one.uploaded();
+        save(&mut two, &second, Instant::now(), true);
+        assert_eq!(lon(&path), 0.8);
+        assert!(!spare.exists());
+    }
+}
+
+#[cfg(test)]
+mod exit_upload_tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    fn soon() -> Instant {
+        Instant::now() + Duration::from_secs(5)
+    }
+
+    fn uploaded(gen: u64, ok: bool) -> Msg {
+        Msg::Uploaded { gen, result: if ok { Ok((1, 1, Vec::new())) } else { Err("no".into()) } }
+    }
+
+    fn answer(msgs: Vec<Msg>) -> bool {
+        let (tx, rx) = channel();
+        msgs.into_iter().for_each(|m| tx.send(m).unwrap());
+        matches!(wait_for_upload(&rx, 2, soon()), Some(Ok(())))
+    }
+
+    #[test]
+    fn only_our_successful_answer_counts_as_saved() {
+        assert!(answer(vec![uploaded(2, true)]));
+        assert!(answer(vec![Msg::BackendSaved { gen: 2, result: Ok(("1".into(), "done".into())) }]));
+        assert!(!answer(vec![uploaded(2, false)]));
+        assert!(!answer(vec![Msg::BackendSaved { gen: 2, result: Err("no".into()) }]));
+        // An older upload's answer, then ours.
+        assert!(answer(vec![uploaded(1, false), uploaded(2, true)]));
+        assert!(!answer(vec![uploaded(1, true), uploaded(2, false)]));
+        // Newer copies on the server: nothing was sent.
+        assert!(!answer(vec![Msg::Remote { gen: 2, remote: Vec::new(), nodes: Graph::default(), gone: Vec::new() }]));
+    }
+
+    #[test]
+    fn no_answer_is_not_saved() {
+        let (tx, rx) = channel();
+        assert!(wait_for_upload(&rx, 2, Instant::now() + Duration::from_millis(20)).is_none());
+        drop(tx);
+        assert!(wait_for_upload(&rx, 2, soon()).is_none());
+    }
+}
+
+#[cfg(test)]
+mod maybe_saved_tests {
+    use super::*;
+    use std::time::Duration;
+
+    const LOST: &str = "no reply. The edits may already be saved in changeset 42: check it before uploading again";
+    const PLAIN: &str = "could not check the server: offline";
+
+    fn path(tag: &str) -> PathBuf {
+        crate::test_support::scratch_dir(tag).join("edits.json")
+    }
+
+    /// An app with one unsaved edit, kept at `path`.
+    fn app(path: &Path) -> App {
+        let mut app = super::super::test_app();
+        app.kept = KeptEdits { server: Some(app.server), path: Some(path.into()), ..KeptEdits::new(true) };
+        app.store.add_node(-0.1, 51.5, Tags::new());
+        app.write_kept(true);
+        app
+    }
+
+    fn text(app: &App, path: &Path) -> Option<String> {
+        read(path, app.server_info()).expect("kept edits").maybe_saved
+    }
+
+    fn failed(app: &App, why: &str) -> Msg {
+        Msg::Uploaded { gen: app.gen, result: Err(why.into()) }
+    }
+
+    fn remote(app: &App) -> Msg {
+        Msg::Remote { gen: app.gen, remote: Vec::new(), nodes: Graph::default(), gone: Vec::new() }
+    }
+
+    /// `msg` arrives, and the frame looks at the edits (not closing).
+    fn arrives(app: &mut App, msg: Msg) {
+        app.tx.send(msg).unwrap();
+        app.poll_messages();
+        app.write_kept(false);
+    }
+
+    fn quit(app: &mut App, msg: Option<Msg>) {
+        app.write_kept(true);
+        if let Some(m) = msg {
+            app.tx.send(m).unwrap();
+        }
+        app.finish_sending(Instant::now() + Duration::from_millis(50));
+    }
+
+    #[test]
+    fn a_file_written_during_an_upload_says_so_until_it_is_answered() {
+        let path = path("maybe-under-way");
+        let mut app = app(&path);
+        for end in [failed(&app, PLAIN), remote(&app)] {
+            app.upload_started();
+            assert_eq!(text(&app, &path), Some(unanswered()));
+            assert!(unanswered().contains(MAYBE_SAVED));
+            arrives(&mut app, end);
+            assert_eq!(text(&app, &path), None);
+        }
+        app.upload_started();
+        let ok = Msg::Uploaded { gen: app.gen, result: Ok((1, 1, Vec::new())) };
+        app.tx.send(ok).unwrap();
+        app.finish_sending(Instant::now() + Duration::from_secs(5));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_warning_stays_until_a_success() {
+        let path = path("maybe-stays");
+        let mut first = app(&path);
+        first.upload_started();
+        let answer = failed(&first, LOST);
+        arrives(&mut first, answer);
+        // The frame after a failure has nothing to wait for.
+        first.write_kept(true);
+        let warned = Some(format!("The last upload failed: {LOST}"));
+        assert_eq!(text(&first, &path), warned);
+        first.upload_started();
+        assert_eq!(text(&first, &path), Some(unanswered()));
+        let answer = failed(&first, PLAIN);
+        arrives(&mut first, answer);
+        assert_eq!(text(&first, &path), warned);
+
+        // Through a restore in a later run.
+        let mut next = super::super::test_app();
+        let offer = read(&path, next.server_info()).unwrap();
+        next.kept = KeptEdits { server: Some(next.server), path: Some(path.clone()), offered: digest(&path), offer: Some(offer), ..KeptEdits::new(true) };
+        next.restore_kept();
+        next.store.add_node(-0.1, 51.5001, Tags::new());
+        next.write_kept(true);
+        assert_eq!(read(&path, next.server_info()).unwrap().undo.len(), 2);
+        assert_eq!(text(&next, &path), warned);
+
+        next.kept.uploaded();
+        next.write_kept(true);
+        assert_eq!(text(&next, &path), None);
+    }
+
+    #[test]
+    fn a_quit_without_an_answer_leaves_the_warning() {
+        let path = path("maybe-quit-silent");
+        let mut app = app(&path);
+        app.upload_started();
+        quit(&mut app, None);
+        assert_eq!(text(&app, &path), Some(unanswered()));
+    }
+
+    #[test]
+    fn a_quit_that_is_answered_keeps_only_a_warning() {
+        for (i, (why, kept)) in [(Some(PLAIN), None), (None, None), (Some(LOST), Some(format!("The last upload failed: {LOST}")))].into_iter().enumerate() {
+            let path = path(&format!("maybe-quit-{i}"));
+            let mut app = app(&path);
+            app.upload_started();
+            let msg = why.map_or_else(|| remote(&app), |w| failed(&app, w));
+            quit(&mut app, Some(msg));
+            assert_eq!(text(&app, &path), kept, "{i}");
+        }
+    }
+
+    #[test]
+    fn a_file_without_it_loads_and_is_written_without_it() {
+        let path = path("maybe-old");
+        let app = app(&path);
+        let json = std::fs::read_to_string(&path).unwrap();
+        assert!(!json.contains("maybe_saved"));
+        assert_eq!(text(&app, &path), None);
+    }
+}
+
+#[cfg(test)]
+mod swap_revision_tests {
+    use super::*;
+    use crate::osm::model::Node;
+
+    #[test]
+    fn restoring_while_the_original_shows_repeats_no_revision() {
+        let mut app = crate::app::test_app();
+        let mut g = Graph::default();
+        g.nodes.insert(1, Node { id: 1, version: 1, lon: -0.1, lat: 51.5, tags: Tags::new() });
+        app.store.merge_loaded(g);
+        app.store.move_node(1, -0.1001, 51.5);
+        app.toggle_original();
+        let shown = app.store.revision;
+        // A file the restore refuses: only the swap back changes the revision.
+        app.kept.offer = Some(EditsFile::from_store(&app.store, &app.server_info().clone(), None, 100));
+        app.restore_kept();
+        assert!(!app.showing_original() && app.kept.offer.is_some());
+        assert!(app.store.revision > shown);
+    }
+}
+
+#[cfg(test)]
+mod warning_lifetime_tests {
+    use super::*;
+    use crate::app::held_input::panel_harness::Window;
+    use crate::osm::model::Node;
+
+    const LOST: &str = "no reply. The edits may already be saved in changeset 42: check it before uploading again";
+
+    fn path(tag: &str) -> PathBuf {
+        crate::test_support::scratch_dir(tag).join("edits.json")
+    }
+
+    fn keep_at(app: &mut App, path: &Path) {
+        app.kept = KeptEdits { server: Some(app.server), path: Some(path.into()), ..KeptEdits::new(true) };
+    }
+
+    fn add(app: &mut App, lat: f64) {
+        app.store.add_node(-0.1, lat, Tags::new());
+    }
+
+    /// The upload of what is there fails in a way that may have saved it.
+    fn fail(app: &mut App) {
+        app.upload_started();
+        app.tx.send(Msg::Uploaded { gen: app.gen, result: Err(LOST.into()) }).unwrap();
+        app.poll_messages();
+        app.write_kept(false);
+    }
+
+    fn warned(app: &mut App, path: &Path) -> bool {
+        app.write_kept(true);
+        read(path, app.server_info()).expect("kept edits").maybe_saved.is_some()
+    }
+
+    /// A window with two unsaved edits whose upload failed.
+    fn failed(path: &Path) -> Window {
+        let mut app = super::super::test_app();
+        keep_at(&mut app, path);
+        add(&mut app, 51.5);
+        add(&mut app, 51.5001);
+        fail(&mut app);
+        assert!(warned(&mut app, path));
+        Window::new(app)
+    }
+
+    fn clear(w: &mut Window) {
+        for button in ["✖ Clear", "Clear edits"] {
+            let p = w.at(button, 0);
+            w.click(p);
+        }
+        assert!(w.app.store.undo.is_empty() && !w.app.store.redo.is_empty());
+    }
+
+    #[test]
+    fn redo_after_clear_brings_the_warning_back() {
+        let path = path("warning-redo");
+        let mut w = failed(&path);
+        clear(&mut w);
+        w.app.write_kept(true);
+        assert!(!path.exists());
+        w.app.store.redo();
+        assert!(warned(&mut w.app, &path));
+    }
+
+    #[test]
+    fn a_new_edit_after_clear_has_no_warning() {
+        for looked in [false, true] {
+            let path = path(&format!("warning-clear-{looked}"));
+            let mut w = failed(&path);
+            clear(&mut w);
+            if looked {
+                w.app.write_kept(false);
+            }
+            add(&mut w.app, 51.5002);
+            assert!(!warned(&mut w.app, &path), "looked in between: {looked}");
+        }
+    }
+
+    #[test]
+    fn a_new_edit_after_undoing_everything_has_no_warning() {
+        let path = path("warning-undone");
+        let mut app = failed(&path).app;
+        app.store.undo();
+        app.store.undo();
+        add(&mut app, 51.5002);
+        assert!(!warned(&mut app, &path));
+    }
+
+    #[test]
+    fn a_new_edit_after_undoing_some_keeps_the_warning() {
+        let path = path("warning-part");
+        let mut app = failed(&path).app;
+        app.store.undo();
+        add(&mut app, 51.5002);
+        assert!(warned(&mut app, &path));
+    }
+
+    #[test]
+    fn a_merge_that_leaves_nothing_to_save_drops_the_warning() {
+        // The server's copy is as you have it, or differs and you take it.
+        for theirs_lat in [51.501, 51.502] {
+            let path = path(&format!("warning-merge-{}", theirs_lat > 51.5015));
+            let mut app = super::super::test_app();
+            keep_at(&mut app, &path);
+            let node = |version, lat| Node { id: 7, version, lon: -0.1, lat, tags: Tags::new() };
+            let mut g = Graph::default();
+            g.nodes.insert(7, node(1, 51.5));
+            app.store.merge_loaded(g);
+            app.store.move_node(7, -0.1, 51.501);
+            fail(&mut app);
+            let remote = vec![(ERef::node(7), Some(Entity::Node(node(2, theirs_lat))))];
+            app.upload_started();
+            app.tx.send(Msg::Remote { gen: app.gen, remote, nodes: Graph::default(), gone: Vec::new() }).unwrap();
+            app.poll_messages();
+            app.write_kept(false);
+            if !app.conflicts.is_empty() {
+                app.resolve_conflict(0, false);
+                app.write_kept(false);
+            }
+            assert!(!app.store.has_changes());
+            add(&mut app, 51.5002);
+            assert!(!warned(&mut app, &path), "theirs at {theirs_lat}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod joined_ways_tests {
+    use super::*;
+    use crate::osm::model::{Node, Way};
+
+    #[test]
+    fn a_join_is_still_known_after_a_restart() {
+        let mut g = Graph::default();
+        for id in 1..=3 {
+            g.put(Entity::Node(Node { id, version: 1, lon: id as f64 * 0.001, lat: 0.0, tags: Tags::new() }));
+        }
+        for (id, nodes) in [(10, vec![1, 2]), (11, vec![2, 3])] {
+            g.put(Entity::Way(Way { id, version: 1, nodes, tags: Tags::new() }));
+        }
+        let mut s = Store::new();
+        s.merge_loaded(g);
+        s.join(&[10, 11]).unwrap();
+        let server = Server { name: "Test".into(), url: "http://localhost:3000".into(), ..Default::default() };
+        let text = serde_json::to_string(&EditsFile::from_store(&s, &server, None, 0)).unwrap();
+        let mut back = Store::new();
+        serde_json::from_str::<EditsFile>(&text).unwrap().restore_into(&mut back, None).unwrap();
+        assert_eq!(back.undo.last().unwrap().joined, [(11, 10)]);
+        // A file from before joins were recorded.
+        let old = text.replace(r#","joined":[[11,10]]"#, "");
+        assert_ne!(old, text);
+        let mut back = Store::new();
+        serde_json::from_str::<EditsFile>(&old).unwrap().restore_into(&mut back, None).unwrap();
+        assert!(back.undo.last().unwrap().joined.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod sent_marks_tests {
+    use super::*;
+    use crate::osm::model::{Node, Way};
+
+    const LOST: &str = "no reply. The edits may already be saved in changeset 42: check it before uploading again";
+
+    fn node(id: Id, version: u32, lon: f64, lat: f64) -> Node {
+        Node { id, version, lon, lat, tags: Tags::new() }
+    }
+
+    /// An app that has loaded `nodes` and `ways`, keeping its edits at a
+    /// path of its own.
+    fn app(tag: &str, nodes: impl IntoIterator<Item = Node>, ways: impl IntoIterator<Item = Way>) -> (App, PathBuf) {
+        let path = crate::test_support::scratch_dir(tag).join("edits.json");
+        let mut app = super::super::test_app();
+        app.kept = KeptEdits { server: Some(app.server), path: Some(path.clone()), ..KeptEdits::new(true) };
+        let mut g = Graph::default();
+        nodes.into_iter().for_each(|n| g.put(Entity::Node(n)));
+        ways.into_iter().for_each(|w| g.put(Entity::Way(w)));
+        app.store.merge_loaded(g);
+        (app, path)
+    }
+
+    /// An app with node 7 loaded.
+    fn with_node_7(tag: &str) -> (App, PathBuf) {
+        app(tag, [node(7, 1, -0.1, 51.5)], [])
+    }
+
+    /// `msg` answers an upload, and the frame looks at the edits.
+    fn answer(app: &mut App, msg: Msg) {
+        app.upload_started();
+        app.tx.send(msg).unwrap();
+        app.poll_messages();
+        app.write_kept(false);
+    }
+
+    /// The upload's reply is lost.
+    fn lose_reply(app: &mut App) {
+        answer(app, Msg::Uploaded { gen: app.gen, result: Err(LOST.into()) });
+    }
+
+    /// Save finds that the server has `theirs` for node 7.
+    fn server_has(app: &mut App, theirs: Option<Node>) {
+        let remote = vec![(ERef::node(7), theirs.map(Entity::Node))];
+        answer(app, Msg::Remote { gen: app.gen, remote, nodes: Graph::default(), gone: Vec::new() });
+    }
+
+    fn warned(app: &mut App, path: &Path) -> bool {
+        app.write_kept(true);
+        read(path, app.server_info()).expect("kept edits").maybe_saved.is_some()
+    }
+
+    fn marks(steps: &[Edit]) -> Vec<bool> {
+        steps.iter().map(|e| e.sent).collect()
+    }
+
+    /// An edit from the lost upload is in redo when a merge finds the rest on
+    /// the server: it may have been saved too.
+    #[test]
+    fn redo_after_a_merge_that_found_the_rest_keeps_the_warning() {
+        let (mut app, path) = with_node_7("merge-redo");
+        app.store.move_node(7, -0.1, 51.501);
+        app.store.add_node(-0.1, 51.6, Tags::new());
+        lose_reply(&mut app);
+        app.store.undo();
+        assert!(warned(&mut app, &path));
+        server_has(&mut app, Some(node(7, 2, -0.1, 51.501)));
+        assert!(app.conflicts.is_empty() && !app.store.has_changes());
+        assert_eq!(app.store.redo.len(), 1);
+        app.store.redo();
+        assert!(warned(&mut app, &path), "the point was in the lost upload");
+    }
+
+    /// A turn refused after splitting puts redo back, marks and all.
+    #[test]
+    fn a_refused_turn_leaves_the_warning_with_the_edits_in_redo() {
+        let nodes = [(1, 0.0, 0.0), (2, -0.001, 0.0), (3, 0.0, 0.001), (4, 0.001, 0.0)].map(|(id, lon, lat)| node(id, 1, lon, lat));
+        let tags = [("highway", "primary"), ("oneway", "yes")].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let (mut app, path) = app("refused-turn", nodes, [Way { id: 2, version: 1, nodes: vec![2, 1, 3, 1, 4, 1], tags }]);
+        app.store.add_node(1.0, 1.0, Tags::new());
+        lose_reply(&mut app);
+        assert!(warned(&mut app, &path));
+        app.store.undo();
+        app.write_kept(false);
+        let legs = crate::turns::legs(&app.store, 1, 30.0);
+        let leg = |n: Id| legs.iter().find(|l| l.neighbour == n).unwrap().clone();
+        assert!(crate::turns::cycle(&mut app.store, 1, &leg(2), &leg(3)).is_err());
+        assert_eq!((app.store.undo.len(), app.store.redo.len()), (0, 1));
+        app.store.redo();
+        assert!(warned(&mut app, &path), "the same edits as before");
+    }
+
+    /// A merge takes the sent step out of the history: what is left was
+    /// never sent.
+    #[test]
+    fn a_new_edit_left_alone_by_a_merge_has_no_warning() {
+        let (mut app, path) = with_node_7("merged-delete");
+        app.store.delete(ERef::node(7));
+        lose_reply(&mut app);
+        app.store.add_node(-0.1, 51.6, Tags::new());
+        server_has(&mut app, None);
+        assert!(app.conflicts.is_empty());
+        assert_eq!((app.store.undo.len(), app.store.redo.len()), (1, 0));
+        assert_eq!(app.store.undo[0].changes.len(), 1);
+        assert!(!warned(&mut app, &path), "only the new point is left, never sent");
+    }
+
+    /// Each step is judged on its own: the sent move is on the server, though
+    /// a later point is still to be saved.
+    #[test]
+    fn a_step_found_on_the_server_loses_its_mark_beside_unsaved_ones() {
+        let (mut app, path) = with_node_7("found-step");
+        app.store.move_node(7, -0.1, 51.501);
+        lose_reply(&mut app);
+        app.store.add_node(-0.1, 51.6, Tags::new());
+        server_has(&mut app, Some(node(7, 2, -0.1, 51.501)));
+        assert!(app.store.has_changes());
+        assert_eq!(marks(&app.store.undo), [false, false]);
+        assert!(!warned(&mut app, &path));
+    }
+
+    /// The server has the sent move, and you have moved the point on. With
+    /// the second move undone, the choice finds the first one there.
+    #[test]
+    fn undoing_a_later_move_lets_the_choice_find_the_sent_one() {
+        for keep_mine in [true, false] {
+            let (mut app, path) = with_node_7(&format!("found-under-{keep_mine}"));
+            app.store.move_node(7, -0.1, 51.501);
+            lose_reply(&mut app);
+            app.store.move_node(7, -0.1, 51.502);
+            server_has(&mut app, Some(node(7, 2, -0.1, 51.501)));
+            assert_eq!(app.conflicts.len(), 1);
+            assert_eq!(marks(&app.store.undo), [true, false], "still differs");
+            app.store.undo();
+            app.after_history();
+            app.resolve_conflict(0, keep_mine);
+            assert_eq!(marks(&app.store.undo), [false]);
+            app.store.add_node(-0.1, 51.6, Tags::new());
+            assert!(!warned(&mut app, &path), "keep mine: {keep_mine}");
+        }
+    }
+
+    /// Nodes 1 to 3 loaded, the first two on way 10.
+    fn with_way(tag: &str) -> (App, PathBuf) {
+        let nodes = (1..=3).map(|id| node(id, 1, id as f64 * 0.001, 51.5));
+        app(tag, nodes, [Way { id: 10, version: 1, nodes: vec![1, 2], tags: Tags::new() }])
+    }
+
+    /// The point went up in the lost upload; you delete your copy, an
+    /// unrelated merge follows, and you undo the deletion.
+    #[test]
+    fn a_sent_point_you_deleted_is_not_found_on_the_server() {
+        let (mut app, path) = with_way("created-deleted");
+        let p = app.store.add_node(0.01, 51.6, Tags::new());
+        lose_reply(&mut app);
+        app.store.delete(ERef::node(p));
+        app.store.move_node(3, 0.003, 51.501);
+        // Somebody else tagged node 3.
+        let mut theirs = node(3, 2, 0.003, 51.5);
+        theirs.tags.insert("name".into(), "x".into());
+        let remote = vec![(ERef::node(3), Some(Entity::Node(theirs)))];
+        let gen = app.gen;
+        answer(&mut app, Msg::Remote { gen, remote, nodes: Graph::default(), gone: Vec::new() });
+        assert!(app.conflicts.is_empty());
+        app.store.undo();
+        app.store.undo();
+        assert_eq!(app.store.diff().len(), 1, "the point is to be created again");
+        assert!(warned(&mut app, &path), "the point was in the lost upload, and nothing has looked for it");
+    }
+
+    /// The vertex went up in the lost upload, so your own upload is the
+    /// newer copy; you take it, then undo that.
+    #[test]
+    fn undoing_use_theirs_after_a_lost_upload_warns_again() {
+        let (mut app, path) = with_way("created-theirs");
+        let v = app.store.insert_node(10, 1, 0.0015, 51.5003).unwrap();
+        lose_reply(&mut app);
+        assert!(warned(&mut app, &path));
+        let mut nodes = Graph::default();
+        for n in [node(1, 1, 0.001, 51.5), node(900, 1, 0.0015, 51.5003), node(2, 1, 0.002, 51.5)] {
+            nodes.put(Entity::Node(n));
+        }
+        let theirs = Way { id: 10, version: 2, nodes: vec![1, 900, 2], tags: Tags::new() };
+        let remote = vec![(ERef::way(10), Some(Entity::Way(theirs)))];
+        let gen = app.gen;
+        answer(&mut app, Msg::Remote { gen, remote, nodes, gone: Vec::new() });
+        assert_eq!(app.conflicts.len(), 1);
+        app.resolve_conflict(0, false);
+        app.store.undo();
+        assert!(app.store.diff().iter().any(|c| c.entity.eref() == ERef::node(v)), "the vertex is to be created again");
+        assert!(warned(&mut app, &path), "the vertex was in the lost upload");
+    }
+
+    /// The first changeset was looked at and is empty, so you upload again,
+    /// and Brisk closes before that upload is answered.
+    #[test]
+    fn a_second_upload_with_no_answer_is_said() {
+        let (mut app, path) = with_way("second-unanswered");
+        app.store.add_node(0.01, 51.6, Tags::new());
+        lose_reply(&mut app);
+        app.upload_started();
+        app.write_kept(true);
+        app.finish_sending(Instant::now());
+        app.write_kept(true);
+        let said = read(&path, app.server_info()).unwrap().maybe_saved;
+        assert_eq!(said, Some(unanswered()));
     }
 }

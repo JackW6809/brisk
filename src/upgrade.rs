@@ -82,7 +82,10 @@ impl Deprecated {
             let Some(v) = tags.get(k).cloned() else { continue };
             if want == "*" {
                 transfer.push(v);
-                tags.remove(k);
+                // "k=* becomes k=*" keeps the tag (and its place in $n).
+                if !replace.iter().any(|(rk, rv)| rk == k && rv == "*") {
+                    tags.remove(k);
+                }
             } else if *want == v {
                 tags.remove(k);
             } else {
@@ -103,6 +106,9 @@ impl Deprecated {
         }
         for (rk, rv) in replace {
             if rv == "*" {
+                if old.iter().any(|(k, v)| k == rk && v == "*") {
+                    continue;
+                }
                 if tags.get(rk).is_none_or(|v| v == "no") {
                     tags.insert(rk.clone(), "yes".into());
                 }
@@ -191,5 +197,21 @@ mod tests {
         assert_eq!(u.tags.get("artwork_type").map(|s| s.as_str()), Some("statue"));
         assert!(!u.tags.contains_key("artwork"));
         assert!(d.upgrade(&tags(&[("highway", "residential"), ("name", "A")]), &p, Geom::Line).is_none());
+    }
+}
+
+#[cfg(test)]
+mod inspector_fix_tests {
+    use super::*;
+
+    #[test]
+    fn renaming_a_tag_keeps_the_kind_of_car_park() {
+        let tags = |kv: &[(&str, &str)]| -> Tags { kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() };
+        let d = Deprecated::load();
+        let p = Presets::load();
+        for (kind, key, old, new) in [("multi-storey", "parking:orientation", "perpendicular", "perpendicular"), ("street_side", "orientation", "orthogonal", "perpendicular")] {
+            let u = d.upgrade(&tags(&[("amenity", "parking"), ("parking", kind), (key, old)]), &p, Geom::Area).unwrap();
+            assert_eq!(u.tags, tags(&[("amenity", "parking"), ("parking", kind), ("orientation", new)]));
+        }
     }
 }

@@ -177,6 +177,20 @@ impl Filter {
         self.is_on(osm_group(tags, closed))
     }
 
+    /// Is the node a point in its own right? It is on no way, or it has tags
+    /// and every way it is on has a fixed shape (see
+    /// [`Dataset::fixed_shape`]): such a line only links the point to
+    /// something, as a place's entry point line does.
+    pub fn standalone(&self, store: &crate::osm::Store, id: crate::osm::Id) -> bool {
+        let parents = store.parent_ways(id);
+        if parents.is_empty() {
+            return true;
+        }
+        let Some(d) = &self.dataset else { return false };
+        store.cur.nodes.get(&id).is_some_and(|n| !n.tags.is_empty())
+            && parents.iter().all(|w| store.cur.ways.get(w).is_some_and(|w| d.fixed_shape(&w.tags)))
+    }
+
     /// Is a stand-alone point (not part of a way) with these tags shown?
     pub fn point_shown(&self, tags: &Tags) -> bool {
         if let Some(d) = &self.dataset {
@@ -198,7 +212,10 @@ const LIFECYCLE: &[&str] = &["proposed", "planned", "construction", "disused", "
 pub fn osm_group(tags: &Tags, closed: bool) -> &'static str {
     let get = |k: &str| tags.get(k).map(String::as_str);
     let has = |k: &str| get(k).is_some_and(|v| v != "no");
-    let lifecycle = LIFECYCLE.iter().any(|p| {
+    // A road or path in use stays in its own group, whatever else is on it
+    // (a cycle path along an old railway), as in iD.
+    let in_use = get("highway").is_some_and(|h| TRAFFIC.contains(&h) || SERVICE.contains(&h) || PATHS.contains(&h));
+    let lifecycle = !in_use && LIFECYCLE.iter().any(|p| {
         tags.keys().any(|k| k.starts_with(&format!("{p}:")))
             || tags.values().any(|v| v == p) && (has("highway") || has("railway") || has("building") || has("landuse"))
     });
@@ -284,5 +301,23 @@ mod tests {
         f.set_hidden("mine", MINE, &["b".to_string(), "unknown".to_string()]);
         assert_eq!(f.hidden_keys("mine", MINE), ["b"]);
         assert_eq!(f.hidden_keys(OSM_NAME, OSM), ["points"]);
+    }
+}
+
+#[cfg(test)]
+mod layers_tests {
+    use super::*;
+
+    fn group(kv: &[(&str, &str)]) -> &'static str {
+        osm_group(&kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), false)
+    }
+
+    #[test]
+    fn a_current_road_or_path_is_not_past_or_future() {
+        assert_eq!(group(&[("highway", "cycleway"), ("railway", "abandoned")]), "paths");
+        assert_eq!(group(&[("highway", "residential"), ("disused:railway", "tram")]), "traffic_roads");
+        assert_eq!(group(&[("highway", "track"), ("railway", "dismantled")]), "service_roads");
+        assert_eq!(group(&[("highway", "construction"), ("construction", "primary")]), "past_future");
+        assert_eq!(group(&[("railway", "abandoned")]), "past_future");
     }
 }

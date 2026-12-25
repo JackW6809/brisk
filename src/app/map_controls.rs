@@ -198,20 +198,21 @@ impl App {
             return;
         }
         let mut results = self.find(&q);
-        // OSM only: places anywhere, through Nominatim, as iD searches.
+        // Places anywhere: a plugin's search for this server, else Nominatim on OSM servers (as iD searches).
+        let plugin_search = self.plugins.iter().find_map(|p| p.place_search(self));
         let osm = self.server_info().supports(Feature::OsmServices);
-        let worldwide = osm && !results.iter().any(|r| matches!(r.2, Found::Place(_)) && r.1 == "Go to this location");
+        let worldwide = (osm || plugin_search.is_some()) && !results.iter().any(|r| matches!(r.2, Found::Place(_)) && r.1 == "Go to this location");
         if worldwide {
             let got = self.places.lock().unwrap().clone();
             match got {
                 Some((asked, Ok(places))) if asked == q => {
-                    for (name, kind, lon, lat) in places.into_iter().take(8usize.saturating_sub(results.len()).max(3)) {
-                        results.push((name, format!("{kind}  ·  worldwide"), Found::Place(project(lon, lat))));
+                    for p in places.into_iter().take(8usize.saturating_sub(results.len()).max(3)) {
+                        results.push((p.title, p.detail, Found::Place(project(p.lon, p.lat))));
                     }
                 }
                 Some((asked, Err(e))) if asked == q => results.push((format!("Place search failed: {e}"), "Try again".into(), Found::Worldwide)),
-                Some((asked, _)) if asked == format!("…{q}") => results.push(("Searching worldwide…".into(), "OpenStreetMap Nominatim".into(), Found::Nothing)),
-                _ => results.push(("Search worldwide…".into(), "Places and addresses anywhere (OpenStreetMap Nominatim)".into(), Found::Worldwide)),
+                Some((asked, _)) if asked == format!("…{q}") => results.push(("Searching worldwide…".into(), plugin_search.as_ref().map_or("OpenStreetMap Nominatim", |s| s.label.as_str()).into(), Found::Nothing)),
+                _ => results.push(("Search worldwide…".into(), plugin_search.as_ref().map_or("Places and addresses anywhere (OpenStreetMap Nominatim)", |s| s.label.as_str()).into(), Found::Worldwide)),
             }
         }
         let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
@@ -220,7 +221,8 @@ impl App {
         let list = Rect::from_min_size(box_rect.left_bottom() + vec2(0.0, 4.0), vec2(w, row_h * results.len().max(1) as f32 + 8.0));
         ui.painter().rect_filled(list, 5.0, Color32::from_white_alpha(245));
         if results.is_empty() {
-            ui.painter().text(list.left_center() + vec2(10.0, 0.0), Align2::LEFT_CENTER, "No results in the loaded data", FontId::proportional(13.0), Color32::from_gray(90));
+            let g = one_line(ui, "No results in the loaded data", FontId::proportional(13.0), Color32::from_gray(90), list.width() - 18.0);
+            ui.painter().galley(list.left_center() + vec2(10.0, -g.size().y / 2.0), g, Color32::from_gray(90));
         }
         for (i, (title, sub, _)) in results.iter().enumerate() {
             let r = Rect::from_min_size(list.left_top() + vec2(4.0, 4.0 + i as f32 * row_h), vec2(w - 8.0, row_h));
@@ -228,8 +230,11 @@ impl App {
             if resp.hovered() {
                 ui.painter().rect_filled(r, 4.0, Color32::from_rgb(220, 230, 255));
             }
-            ui.painter().text(r.left_top() + vec2(8.0, 3.0), Align2::LEFT_TOP, title, FontId::proportional(13.5), Color32::from_gray(15));
-            ui.painter().text(r.left_bottom() + vec2(8.0, -3.0), Align2::LEFT_BOTTOM, sub, FontId::proportional(11.0), Color32::from_gray(100));
+            let text_w = r.width() - 16.0;
+            let g = one_line(ui, title, FontId::proportional(13.5), Color32::from_gray(15), text_w);
+            ui.painter().galley(r.left_top() + vec2(8.0, 3.0), g, Color32::from_gray(15));
+            let g = one_line(ui, sub, FontId::proportional(11.0), Color32::from_gray(100), text_w);
+            ui.painter().galley(r.left_bottom() + vec2(8.0, -3.0 - g.size().y), g, Color32::from_gray(100));
             if resp.clicked() {
                 chosen = Some(i);
             }
@@ -238,14 +243,14 @@ impl App {
             match results[i].2 {
                 Found::Feature(r) => {
                     self.zoom_to(r, rect);
-                    self.selected = Some(r);
+                    self.select_listed(vec![r]);
                 }
                 Found::Place(p) => {
                     self.cam.center = p;
                     self.cam.zoom = self.cam.zoom.max(17.0);
                 }
                 Found::Worldwide => {
-                    self.search_places(q.clone(), ui.ctx().clone());
+                    self.search_places(q.clone(), plugin_search, ui.ctx().clone());
                     return;
                 }
                 Found::Nothing => return,
@@ -254,13 +259,16 @@ impl App {
         }
     }
 
-    /// Asks Nominatim for places matching `q`, in the background; the
-    /// results show in the search list when they come.
-    fn search_places(&mut self, q: String, ctx: egui::Context) {
+    /// Asks the plugin's search (else Nominatim) for places matching `q`, in
+    /// the background; the results show in the search list when they come.
+    fn search_places(&mut self, q: String, plugin_search: Option<crate::plugin::PlaceSearch>, ctx: egui::Context) {
         let slot = self.places.clone();
         *slot.lock().unwrap() = Some((format!("…{q}"), Ok(Vec::new())));
         std::thread::spawn(move || {
-            let res = nominatim(&q);
+            let res = match plugin_search {
+                Some(s) => (s.search)(&q),
+                None => nominatim(&q),
+            };
             *slot.lock().unwrap() = Some((q, res));
             crate::pacing::wake(&ctx);
         });
@@ -280,7 +288,8 @@ impl App {
             .split_once('/')
             .and_then(|(k, id)| Some(ERef { kind: Kind::parse(k)?, id: id.trim().parse().ok()? }))
             .or_else(|| {
-                let (k, id) = lower.split_at(1);
+                // Byte 1 may be inside a letter ("école").
+                let (k, id) = lower.split_at_checked(1)?;
                 let kind = match k {
                     "n" => Kind::Node,
                     "w" => Kind::Way,
@@ -596,8 +605,8 @@ pub(super) fn address_text(tags: &Tags) -> Option<String> {
     Some(parts.join(", "))
 }
 
-/// Places matching `q` from OpenStreetMap's Nominatim: (name, type, lon, lat).
-fn nominatim(q: &str) -> Result<Vec<(String, String, f64, f64)>, String> {
+/// Places matching `q` from OpenStreetMap's Nominatim.
+fn nominatim(q: &str) -> Result<Vec<crate::plugin::Place>, String> {
     let agent = crate::http::agent(std::time::Duration::from_secs(10));
     let resp = agent
         .get("https://nominatim.openstreetmap.org/search")
@@ -614,7 +623,7 @@ fn nominatim(q: &str) -> Result<Vec<(String, String, f64, f64)>, String> {
             let num = |k: &str| p.get(k).and_then(|x| x.as_str()).and_then(|x| x.parse::<f64>().ok());
             let name = p.get("display_name")?.as_str()?.to_string();
             let kind = p.get("type").and_then(|x| x.as_str()).unwrap_or("place").replace('_', " ");
-            Some((name, kind, num("lon")?, num("lat")?))
+            Some(crate::plugin::Place { title: name, detail: format!("{kind}  ·  worldwide"), lon: num("lon")?, lat: num("lat")? })
         })
         .collect())
 }
@@ -702,5 +711,32 @@ mod top_message_tests {
         let r = top_message_rect(area, vec2(290.0, 20.0), 20.0, None);
         assert_eq!(r.center().x, area.center().x);
         assert_eq!(r.top(), area.top() + 20.0);
+    }
+}
+
+/// Lays text out as a single line, cut off with "…" if it is wider than `max_width`.
+fn one_line(ui: &egui::Ui, text: &str, font_id: FontId, color: Color32, max_width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font_id, color);
+    job.wrap.max_width = max_width;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    ui.painter().layout_job(job)
+}
+
+#[cfg(test)]
+mod non_ascii_search_tests {
+    use super::*;
+
+    #[test]
+    fn a_search_starting_with_a_non_ascii_letter_does_not_crash() {
+        let mut app = crate::app::test_app();
+        for q in ["\u{c9}cole", "\u{d6}denplan", "\u{6771}\u{4eac}"] {
+            assert!(app.find(q).is_empty());
+        }
+        let a = app.store.add_node(0.0, 0.0, Tags::new());
+        let b = app.store.add_node(0.001, 0.0, Tags::new());
+        let way = app.store.start_way(a, b);
+        assert_eq!(app.find(&format!("w{way}")).len(), 1);
     }
 }

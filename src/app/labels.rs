@@ -332,11 +332,13 @@ impl App {
         for i in self.area_labels_in_view(rect, 0.0) {
             let (id, c, area) = &self.area_labels[i];
             let Some(w) = self.store.cur.ways.get(id) else { continue };
+            // The name may have gone since the list was made.
+            let Some(name) = w.tags.get("name") else { continue };
             let p = self.cam.to_screen(*c, rect);
             if !rect.contains(p) || area * s2 < 4000.0 {
                 continue;
             }
-            halo_text(p, &w.tags["name"], egui::Align2::CENTER_CENTER, 12.0, &mut placed);
+            halo_text(p, name, egui::Align2::CENTER_CENTER, 12.0, &mut placed);
         }
         if self.cam.zoom >= 17.0 {
             // The most important places first, so a busy square names
@@ -1257,5 +1259,33 @@ mod label_tests {
             placed.push(b);
             rects.push(b);
         }
+    }
+}
+
+#[cfg(test)]
+mod removed_name_tests {
+    use super::*;
+    use crate::geo::unproject;
+    use crate::osm::Tags;
+
+    #[test]
+    fn an_area_whose_name_was_just_removed_draws_no_label() {
+        let mut app = crate::app::test_app();
+        let c = app.cam.center;
+        let ids: Vec<_> = [[-20.0, -20.0], [20.0, -20.0], [20.0, 20.0]]
+            .iter()
+            .map(|d| {
+                let (lon, lat) = unproject([c[0] + d[0], c[1] + d[1]]);
+                app.store.add_node(lon, lat, Tags::new())
+            })
+            .collect();
+        let way = app.store.start_way(ids[0], ids[1]);
+        app.store.append_to_way(way, ids[2]);
+        app.store.append_to_way(way, ids[0]);
+        // The list still has the area: the map hasn't been rebuilt yet.
+        app.area_labels = vec![(way, c, 1.0e6)];
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let _ = ctx.run(Default::default(), |ctx| app.draw_labels(&ctx.layer_painter(egui::LayerId::background()), rect));
     }
 }

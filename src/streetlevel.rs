@@ -160,6 +160,7 @@ fn prop_text(p: Option<&crate::mvt::Prop>) -> Option<String> {
     match p? {
         crate::mvt::Prop::Text(s) if !s.is_empty() => Some(s.clone()),
         crate::mvt::Prop::Num(v) if v.fract() == 0.0 && *v >= 0.0 => Some(format!("{}", *v as u64)),
+        crate::mvt::Prop::Int(v) if *v >= 0 => Some(v.to_string()),
         _ => None,
     }
 }
@@ -546,5 +547,42 @@ mod tests {
         // Last of its sequence; or not in the list at all.
         assert_eq!(parse_mapillary_image(&v, &seq[..2]).unwrap().next, None);
         assert_eq!(parse_mapillary_image(&v, &[]).unwrap().prev, None);
+    }
+}
+
+#[cfg(test)]
+mod layers_tests {
+    use super::*;
+
+    /// A length-delimited protobuf field (short ones only).
+    fn field(n: u8, body: &[u8]) -> Vec<u8> {
+        let mut v = vec![n << 3 | 2, body.len() as u8];
+        v.extend_from_slice(body);
+        v
+    }
+
+    #[test]
+    fn a_long_photo_id_is_not_rounded() {
+        // An int64 and a uint64 value, both above 2^53.
+        for wire_field in [4u8, 5] {
+            let mut id = vec![wire_field << 3];
+            let mut n = 28676088875339345u64;
+            while n >= 0x80 {
+                id.push(n as u8 | 0x80);
+                n >>= 7;
+            }
+            id.push(n as u8);
+            let mut feature = field(2, &[0, 0, 1, 1]);
+            feature.extend([0x18, 1]);
+            feature.extend(field(4, &[9, 0, 0]));
+            let mut layer = field(1, b"image");
+            layer.extend(field(2, &feature));
+            layer.extend(field(3, b"id"));
+            layer.extend(field(3, b"sequence_id"));
+            layer.extend(field(4, &id));
+            layer.extend(field(4, &field(1, b"seq")));
+            let c = parse_tile(Service::Mapillary, 14, 0, 0, &field(3, &layer)).unwrap();
+            assert_eq!(&*c.photos[0].id, "28676088875339345");
+        }
     }
 }

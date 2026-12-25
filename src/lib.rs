@@ -110,6 +110,7 @@ pub mod recent_presets;
 pub mod saved_comments;
 pub mod presets;
 pub mod region;
+mod region_borders;
 pub mod review;
 mod run;
 pub use run::run;

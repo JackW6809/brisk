@@ -157,24 +157,32 @@ fn fetch_info(agent: &ureq::Agent, key: &InfoKey, sequence: &str, token: Option<
             let token = token.ok_or("no Mapillary token")?;
             let v = json(&get(agent, &sl::mapillary_image_url(&key.1), Some(token))?)?;
             let seq = v.get("sequence").and_then(|s| s.as_str()).unwrap_or(sequence).to_string();
-            let cached = seqs.lock().unwrap().get(&seq).cloned();
-            let ids = match cached {
-                Some(ids) => ids,
-                None if seq.is_empty() => Vec::new(),
-                None => {
-                    // Without its sequence the photo still shows, just without prev/next.
-                    let ids = get(agent, &sl::mapillary_sequence_url(&seq), Some(token)).ok().and_then(|b| json(&b).ok()).map(|v| sl::parse_mapillary_sequence(&v)).unwrap_or_default();
-                    let mut s = seqs.lock().unwrap();
-                    if s.len() > 200 {
-                        s.clear();
-                    }
-                    s.insert(seq, ids.clone());
-                    ids
-                }
-            };
+            let ids = sequence_ids(seqs, seq, |seq| {
+                let v = json(&get(agent, &sl::mapillary_sequence_url(seq), Some(token)).ok()?).ok()?;
+                v.get("data")?.is_array().then(|| sl::parse_mapillary_sequence(&v))
+            });
             sl::parse_mapillary_image(&v, &ids).map_err(|e| e.to_string())
         }
     }
+}
+
+/// The photo ids of a sequence, asked once and then remembered. Without
+/// them the photo still shows, just without prev/next; a failed `fetch`
+/// isn't remembered, so the sequence's next photo asks again.
+fn sequence_ids(seqs: &Mutex<HashMap<String, Vec<String>>>, seq: String, fetch: impl FnOnce(&str) -> Option<Vec<String>>) -> Vec<String> {
+    if let Some(ids) = seqs.lock().unwrap().get(&seq) {
+        return ids.clone();
+    }
+    if seq.is_empty() {
+        return Vec::new();
+    }
+    let Some(ids) = fetch(&seq) else { return Vec::new() };
+    let mut s = seqs.lock().unwrap();
+    if s.len() > 200 {
+        s.clear();
+    }
+    s.insert(seq, ids.clone());
+    ids
 }
 
 fn decode_image(bytes: &[u8]) -> Result<ColorImage, String> {
@@ -719,5 +727,19 @@ mod tests {
         let mut keys: Vec<_> = m.keys().copied().collect();
         keys.sort();
         assert_eq!(keys, vec![0, 4, 5, 99]);
+    }
+}
+
+#[cfg(test)]
+mod layers_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_sequence_list_is_asked_for_again() {
+        let seqs = Mutex::default();
+        assert!(sequence_ids(&seqs, "s".into(), |_| None).is_empty());
+        let ids = vec!["1".to_string(), "2".to_string()];
+        assert_eq!(sequence_ids(&seqs, "s".into(), |_| Some(ids.clone())), ids);
+        assert_eq!(sequence_ids(&seqs, "s".into(), |_| panic!("remembered")), ids);
     }
 }

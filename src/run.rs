@@ -163,9 +163,31 @@ pub fn run(plugins: Vec<Box<dyn Plugin>>) -> Result<()> {
     eframe::run_native(
         "brisk",
         native,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, opts)))),
+        Box::new(move |cc| {
+            bring_on_screen(cc);
+            Ok(Box::new(App::new(cc, opts)))
+        }),
     )
     .map_err(|e| anyhow!("{e}"))
+}
+
+/// The saved window position may be on a screen that is no longer attached.
+/// macOS moves such a window back by itself; Windows leaves it where it
+/// can't be seen, so it is moved to the main screen.
+#[allow(unused_variables)]
+fn bring_on_screen(cc: &eframe::CreationContext<'_>) {
+    #[cfg(windows)]
+    {
+        use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
+        use windows_sys::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
+        let Ok(handle) = cc.window_handle() else { return };
+        let RawWindowHandle::Win32(window) = handle.as_raw() else { return };
+        // SAFETY: the handle is of the window eframe has just made.
+        let monitor = unsafe { MonitorFromWindow(window.hwnd.get() as _, MONITOR_DEFAULTTONULL) };
+        if monitor.is_null() {
+            cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(40.0, 40.0)));
+        }
+    }
 }
 
 /// Signs in to a server and saves the sign-in, like the app's button.

@@ -1,7 +1,7 @@
 //! The opening-hours editor (`schedule` fields): the text, what it says in
 //! words, and a day-by-day grid.
 
-use super::{set_value, text_width, Inspector, MAX_LEN};
+use super::{set_value, text_width, Inspector};
 use crate::osm::model::Tags;
 use crate::presets::Field;
 use eframe::egui::{self, RichText};
@@ -131,7 +131,7 @@ impl Inspector {
         if week != before {
             // The grid's boxes are numbered by position: start them afresh.
             self.buf.retain(|k, _| !k.starts_with(&format!("{key}#hours#")));
-            match oh::write_checked(&week, MAX_LEN) {
+            match oh::write_checked(&week, self.char_limit()) {
                 Ok(text) => {
                     self.buf.remove(&warn_key);
                     changed |= set_value(out, key, &text);

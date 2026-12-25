@@ -9,6 +9,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 use serde_json::Value;
+use std::borrow::Cow;
 
 /// One line (a track, route, LineString or polygon ring), in Mercator metres.
 #[derive(Clone, Debug, Default)]
@@ -193,9 +194,10 @@ fn valid(lon: f64, lat: f64) -> bool {
 
 /// Reads a file by its extension (or, failing that, its content).
 pub fn parse(name: &str, bytes: &[u8]) -> Result<CustomData> {
+    // A file name, not an address: a '#' or '?' in it is part of the name.
     let lower = name.to_lowercase();
-    let lower = lower.split(['?', '#']).next().unwrap_or("");
-    let text = String::from_utf8_lossy(bytes);
+    let text = to_utf8(bytes);
+    let text = String::from_utf8_lossy(&text);
     let head = text.trim_start().trim_start_matches('\u{feff}');
     let mut data = if lower.ends_with(".gpx") {
         parse_gpx(bytes)?
@@ -273,17 +275,22 @@ fn object(d: &mut CustomData, v: &Value, feature: Option<usize>) -> Result<()> {
                 bail!("unknown GeoJSON type {t}");
             }
             let i = feature.unwrap_or_else(|| d.feature(Feature::new(t)));
+            // A point is a shape of its own, as is each part of a Multi.
+            let point = |d: &mut CustomData, mut p: [f64; 2]| {
+                p[0] += turn(&[p]);
+                d.point(p, i);
+            };
             match t {
                 "Point" => {
                     if let Some(p) = position(c) {
-                        d.point(p, i);
+                        point(d, p);
                     }
                 }
-                "MultiPoint" => positions(c).into_iter().for_each(|p| d.point(p, i)),
-                "LineString" => d.line(&positions(c), i),
+                "MultiPoint" => positions(c).into_iter().for_each(|p| point(d, p)),
+                "LineString" => d.line(&line_string(c), i),
                 "MultiLineString" => {
                     for l in c.as_array().into_iter().flatten() {
-                        d.line(&positions(l), i);
+                        d.line(&line_string(l), i);
                     }
                 }
                 "Polygon" => d.polygon(&rings(c), i),
@@ -299,18 +306,46 @@ fn object(d: &mut CustomData, v: &Value, feature: Option<usize>) -> Result<()> {
     Ok(())
 }
 
+/// Longitudes may run to ±360: drawing tools and data sets from 0 to 360 go
+/// past ±180 so that a shape stays whole (see [`turn`]).
 fn position(v: &Value) -> Option<[f64; 2]> {
     let a = v.as_array()?;
     let (lon, lat) = (a.first()?.as_f64()?, a.get(1)?.as_f64()?);
-    valid(lon, lat).then_some([lon, lat])
+    // Half of it in the usual range is all of it in twice that.
+    valid(lon / 2.0, lat).then_some([lon, lat])
 }
 
 fn positions(v: &Value) -> Vec<[f64; 2]> {
     v.as_array().into_iter().flatten().filter_map(position).collect()
 }
 
+/// What to add to a shape's longitudes (0 or ±360) to bring the middle of
+/// them onto the map. The shape moves as one, so part of it may stay past ±180.
+fn turn(shape: &[[f64; 2]]) -> f64 {
+    let (min, max) = shape.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p[0]), b.max(p[0])));
+    let middle = (min + max) / 2.0;
+    if middle > 180.0 {
+        -360.0
+    } else if middle < -180.0 {
+        360.0
+    } else {
+        0.0
+    }
+}
+
+fn line_string(v: &Value) -> Vec<[f64; 2]> {
+    let mut pts = positions(v);
+    let by = turn(&pts);
+    pts.iter_mut().for_each(|p| p[0] += by);
+    pts
+}
+
+/// A polygon's rings, the holes moved with the outer one.
 fn rings(v: &Value) -> Vec<Vec<[f64; 2]>> {
-    v.as_array().into_iter().flatten().map(positions).collect()
+    let mut rings: Vec<Vec<[f64; 2]>> = v.as_array().into_iter().flatten().map(positions).collect();
+    let by = rings.first().map_or(0.0, |r| turn(r));
+    rings.iter_mut().flatten().for_each(|p| p[0] += by);
+    rings
 }
 
 // ---------------------------------------------------------------- GPX
@@ -333,7 +368,8 @@ fn gpx_at(e: &BytesStart) -> Option<[f64; 2]> {
 /// Tracks (each segment a line), routes and waypoints. Their simple child
 /// elements (name, desc, time, ele, type…) become the properties.
 pub fn parse_gpx(bytes: &[u8]) -> Result<CustomData> {
-    let mut reader = Reader::from_reader(bytes);
+    let bytes = to_utf8(bytes);
+    let mut reader = Reader::from_reader(&bytes[..]);
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
     let mut d = CustomData::default();
@@ -346,7 +382,8 @@ pub fn parse_gpx(bytes: &[u8]) -> Result<CustomData> {
     loop {
         let ev = reader.read_event_into(&mut buf).context("reading GPX")?;
         let text = match &ev {
-            Event::Text(t) => Some(t.unescape().map(|s| s.into_owned()).unwrap_or_default()),
+            // An entity XML doesn't define (&nbsp;) leaves the text as written.
+            Event::Text(t) => Some(t.unescape().map(|s| s.into_owned()).unwrap_or_else(|_| String::from_utf8_lossy(t).into_owned())),
             Event::CData(t) => Some(String::from_utf8_lossy(t).into_owned()),
             _ => None,
         };
@@ -412,6 +449,42 @@ pub fn parse_gpx(bytes: &[u8]) -> Result<CustomData> {
     Ok(d)
 }
 
+/// An XML file as UTF-8, the only encoding the reader takes. UTF-16 is
+/// known by its byte order mark and the one-byte Western encodings by the
+/// declaration; anything else keeps what it can.
+fn to_utf8(bytes: &[u8]) -> Cow<'_, [u8]> {
+    let utf16 = |unit: fn([u8; 2]) -> u16| {
+        let units = bytes[2..].chunks_exact(2).map(|c| unit([c[0], c[1]]));
+        Cow::Owned(char::decode_utf16(units).map(|c| c.unwrap_or('\u{fffd}')).collect::<String>().into_bytes())
+    };
+    if bytes.starts_with(&[0xff, 0xfe]) {
+        return utf16(u16::from_le_bytes);
+    }
+    if bytes.starts_with(&[0xfe, 0xff]) {
+        return utf16(u16::from_be_bytes);
+    }
+    // The declaration, when the file has one: <?xml … encoding="…"?>
+    let start = bytes.trim_ascii_start();
+    let declaration = start.starts_with(b"<?xml").then(|| &start[..start.iter().position(|b| *b == b'>').unwrap_or(0)]);
+    let declaration = declaration.map(|d| String::from_utf8_lossy(d).to_ascii_lowercase()).unwrap_or_default();
+    let encoding = declaration.split_once("encoding").and_then(|(_, rest)| rest.split(['"', '\'']).nth(1));
+    if matches!(encoding, Some("iso-8859-1" | "latin1" | "windows-1252")) {
+        // Latin-1's bytes are the code points; windows-1252 puts printable
+        // characters where Latin-1 has unused controls, and files that say
+        // Latin-1 often mean it.
+        const HIGH: [char; 32] = [
+            '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}',
+            '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
+        ];
+        let text: String = bytes.iter().map(|&b| if (0x80..0xa0).contains(&b) { HIGH[usize::from(b - 0x80)] } else { char::from(b) }).collect();
+        return Cow::Owned(text.into_bytes());
+    }
+    match String::from_utf8_lossy(bytes) {
+        Cow::Borrowed(s) => Cow::Borrowed(s.as_bytes()),
+        Cow::Owned(s) => Cow::Owned(s.into_bytes()),
+    }
+}
+
 /// The tag name without its namespace prefix.
 fn local(name: &[u8]) -> Vec<u8> {
     name.rsplit(|b| *b == b':').next().unwrap_or(name).to_ascii_lowercase()
@@ -422,7 +495,8 @@ fn local(name: &[u8]) -> Vec<u8> {
 /// Placemarks' Points, LineStrings and Polygons (also inside MultiGeometry),
 /// with their name, description and ExtendedData as properties.
 pub fn parse_kml(bytes: &[u8]) -> Result<CustomData> {
-    let mut reader = Reader::from_reader(bytes);
+    let bytes = to_utf8(bytes);
+    let mut reader = Reader::from_reader(&bytes[..]);
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
     let mut d = CustomData::default();
@@ -436,7 +510,8 @@ pub fn parse_kml(bytes: &[u8]) -> Result<CustomData> {
     loop {
         let ev = reader.read_event_into(&mut buf).context("reading KML")?;
         let text = match &ev {
-            Event::Text(t) => Some(t.unescape().map(|s| s.into_owned()).unwrap_or_default()),
+            // An entity XML doesn't define (&nbsp;) leaves the text as written.
+            Event::Text(t) => Some(t.unescape().map(|s| s.into_owned()).unwrap_or_else(|_| String::from_utf8_lossy(t).into_owned())),
             Event::CData(t) => Some(String::from_utf8_lossy(t).into_owned()),
             _ => None,
         };
@@ -453,7 +528,7 @@ pub fn parse_kml(bytes: &[u8]) -> Result<CustomData> {
                             .with_checks(false)
                             .flatten()
                             .find(|a| local(a.key.as_ref()) == b"name")
-                            .and_then(|a| a.unescape_value().ok().map(|v| v.into_owned()));
+                            .map(|a| a.unescape_value().map(|v| v.into_owned()).unwrap_or_else(|_| String::from_utf8_lossy(&a.value).into_owned()));
                     }
                     _ => {}
                 }
@@ -645,5 +720,116 @@ mod tests {
         let d = parse_geojson(&json).unwrap();
         assert_eq!(d.points.len(), 100);
         assert!(d.points.iter().all(|p| p.name.as_ref().is_some_and(|n| n.chars().count() == MAX_LABEL_CHARS)));
+    }
+}
+
+#[cfg(test)]
+mod layers_tests {
+    use super::*;
+
+    fn prop<'a>(d: &'a CustomData, key: &str) -> Option<&'a str> {
+        d.features[0].props.iter().find(|p| p.0 == key).map(|p| p.1.as_str())
+    }
+
+    const GPX: &str = "<gpx><wpt lat=\"1\" lon=\"2\"><name>Caf\u{e9} \u{2013} 1</name></wpt></gpx>";
+
+    #[test]
+    fn names_in_other_encodings_are_read() {
+        // windows-1252: é is 0xE9, the en dash 0x96.
+        let mut latin = b"<?xml version=\"1.0\" encoding=\"windows-1252\"?><gpx><wpt lat=\"1\" lon=\"2\"><name>Caf\xe9 \x96 1</name></wpt></gpx>".to_vec();
+        assert_eq!(prop(&parse_gpx(&latin).unwrap(), "name"), Some("Caf\u{e9} \u{2013} 1"));
+        latin = b"<?xml version='1.0' encoding='ISO-8859-1'?><kml><Placemark><name>Caf\xe9</name><Point><coordinates>2,1</coordinates></Point></Placemark></kml>".to_vec();
+        assert_eq!(prop(&parse("a.kml", &latin).unwrap(), "name"), Some("Caf\u{e9}"));
+        for le in [true, false] {
+            let bytes: Vec<u8> = std::iter::once(0xfeff).chain(GPX.encode_utf16()).flat_map(|u| if le { u.to_le_bytes() } else { u.to_be_bytes() }).collect();
+            assert_eq!(prop(&parse("track", &bytes).unwrap(), "name"), Some("Caf\u{e9} \u{2013} 1"));
+        }
+        // Not UTF-8 and nothing says what it is: the rest of the name stays.
+        let unknown = b"<gpx><wpt lat=\"1\" lon=\"2\"><name>Caf\xe9</name></wpt></gpx>";
+        assert_eq!(prop(&parse_gpx(unknown).unwrap(), "name"), Some("Caf\u{fffd}"));
+    }
+
+    #[test]
+    fn a_hash_in_the_name_leaves_the_extension() {
+        // Nothing in the content says GPX: only the name does.
+        let gpx = b"<!-- made by hand --><x:gpx><wpt lat=\"1\" lon=\"2\"/></x:gpx>";
+        assert!(parse("Ride #3.gpx", gpx).is_ok());
+        assert!(parse("why?.GPX", gpx).is_ok());
+    }
+
+    #[test]
+    fn an_unknown_entity_keeps_the_text() {
+        let gpx = b"<gpx><wpt lat=\"1\" lon=\"2\"><name>a&nbsp;b</name></wpt></gpx>";
+        assert_eq!(prop(&parse_gpx(gpx).unwrap(), "name"), Some("a&nbsp;b"));
+        let kml = b"<kml><Placemark><description>a&nbsp;b</description><ExtendedData><Data name=\"x&nbsp;y\"><value>1</value></Data></ExtendedData><Point><coordinates>2,1</coordinates></Point></Placemark></kml>";
+        let d = parse_kml(kml).unwrap();
+        assert_eq!(prop(&d, "description"), Some("a&nbsp;b"));
+        assert_eq!(prop(&d, "x&nbsp;y"), Some("1"));
+    }
+}
+
+#[cfg(test)]
+mod antimeridian_tests {
+    use super::*;
+
+    fn geojson(kind: &str, coordinates: &str) -> Result<CustomData> {
+        parse_geojson(&format!(r#"{{"type":"{kind}","coordinates":{coordinates}}}"#))
+    }
+
+    fn at(lons: &[f64]) -> Vec<[f64; 2]> {
+        lons.iter().map(|lon| project(*lon, 1.0)).collect()
+    }
+
+    #[test]
+    fn a_line_past_180_keeps_its_points() {
+        let d = geojson("LineString", "[[178,1],[179,1],[181,1],[182,1]]").unwrap();
+        assert_eq!(d.lines[0].pts, at(&[178.0, 179.0, 181.0, 182.0]));
+    }
+
+    #[test]
+    fn an_area_and_its_hole_move_together() {
+        // The hole's own middle is past 180, the area's is not.
+        let d = geojson(
+            "Polygon",
+            "[[[176,1],[182,1],[182,1],[176,1]],[[180.5,1],[181,1],[181,1],[180.5,1]]]",
+        )
+        .unwrap();
+        assert_eq!(d.polygons[0].rings[0].pts, at(&[176.0, 182.0, 182.0, 176.0]));
+        assert_eq!(d.polygons[0].rings[1].pts, at(&[180.5, 181.0, 181.0, 180.5]));
+        // Mostly past 180: both move, though the hole alone would stay.
+        let d = geojson("Polygon", "[[[178,1],[184,1],[184,1],[178,1]],[[179,1],[179.5,1],[179.5,1],[179,1]]]").unwrap();
+        assert_eq!(d.polygons[0].rings[0].pts, at(&[-182.0, -176.0, -176.0, -182.0]));
+        assert_eq!(d.polygons[0].rings[1].pts, at(&[-181.0, -180.5, -180.5, -181.0]));
+    }
+
+    #[test]
+    fn a_shape_off_the_map_is_shifted_onto_it() {
+        let d = geojson("LineString", "[[190,1],[200,1]]").unwrap();
+        assert_eq!(d.lines[0].pts, at(&[-170.0, -160.0]));
+        let d = geojson("LineString", "[[-200,1],[-190,1]]").unwrap();
+        assert_eq!(d.lines[0].pts, at(&[160.0, 170.0]));
+        let d = geojson("Point", "[200,1]").unwrap();
+        assert_eq!(d.points[0].at, project(-160.0, 1.0));
+    }
+
+    #[test]
+    fn each_part_is_a_shape_of_its_own() {
+        let d = geojson("MultiPoint", "[[10,1],[350,1]]").unwrap();
+        assert_eq!(d.points.iter().map(|p| p.at).collect::<Vec<_>>(), at(&[10.0, -10.0]));
+        let d = geojson("MultiLineString", "[[[10,1],[20,1]],[[190,1],[200,1]]]").unwrap();
+        assert_eq!(d.lines[0].pts, at(&[10.0, 20.0]));
+        assert_eq!(d.lines[1].pts, at(&[-170.0, -160.0]));
+        let d = geojson("MultiPolygon", "[[[[10,1],[20,1],[20,1],[10,1]]],[[[190,1],[200,1],[200,1],[190,1]]]]").unwrap();
+        assert_eq!(d.polygons[0].rings[0].pts, at(&[10.0, 20.0, 20.0, 10.0]));
+        assert_eq!(d.polygons[1].rings[0].pts, at(&[-170.0, -160.0, -160.0, -170.0]));
+    }
+
+    #[test]
+    fn past_360_and_other_formats_stay_refused() {
+        assert!(parse("a.geojson", br#"{"type":"Point","coordinates":[361,1]}"#).is_err());
+        assert!(parse("a.geojson", br#"{"type":"Point","coordinates":[-361,1]}"#).is_err());
+        assert!(parse("a.geojson", br#"{"type":"Point","coordinates":[10,91]}"#).is_err());
+        assert!(parse("a.gpx", br#"<gpx><wpt lat="1" lon="200"/></gpx>"#).is_err());
+        assert!(parse("a.kml", b"<kml><Placemark><Point><coordinates>200,1</coordinates></Point></Placemark></kml>").is_err());
     }
 }

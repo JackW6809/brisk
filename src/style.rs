@@ -502,38 +502,52 @@ pub fn area_exception(k: &str, v: &str) -> bool {
     )
 }
 
-/// True when a closed way with these tags is an area (iD's areaKeys, simplified).
+/// True when a closed way with these tags is an area (iD's areaKeys,
+/// simplified). As in iD, one tag that suggests an area is enough, whatever
+/// else is there: a fenced school is still a school's grounds. `highway`,
+/// `barrier` and `railway` only fail to suggest one.
 pub fn is_area(tags: &Tags) -> bool {
-    let get = |k: &str| tags.get(k).map(|s| s.as_str());
-    match get("area") {
+    match tags.get("area").map(String::as_str) {
         Some("yes") => return true,
         Some("no") => return false,
         _ => {}
     }
-    if tags.iter().any(|(k, v)| area_exception(k, v)) {
-        return true;
+    let line = ["highway", "barrier", "railway"].iter().any(|k| tags.contains_key(*k));
+    tags.iter().any(|(k, v)| area_exception(k, v) || suggests_area(k, v) && !(line && along_the_line(k, v)))
+}
+
+/// Keys that make a closed way an area, unless the value is one for lines.
+fn suggests_area(k: &str, v: &str) -> bool {
+    match k {
+        "natural" => !matches!(v, "coastline" | "cliff" | "tree_row" | "ridge" | "arete" | "valley" | "earth_bank"),
+        "waterway" => matches!(v, "riverbank" | "dock" | "boatyard" | "dam" | "fuel"),
+        "man_made" => !matches!(v, "pipeline" | "embankment" | "cutline" | "groyne" | "breakwater" | "pier"),
+        "boundary" => v != "administrative",
+        "building" | "building:part" | "landuse" | "leisure" | "amenity" | "shop" | "tourism" | "place" | "aeroway" | "historic"
+        | "office" | "craft" | "healthcare" | "military" | "public_transport" | "playground" | "golf" | "power" | "emergency"
+        | "club" | "indoor" | "water" | "parking" => true,
+        _ => false,
     }
-    if get("highway").is_some() || get("barrier").is_some() {
-        return false;
-    }
-    if let Some(n) = get("natural") {
-        return !matches!(n, "coastline" | "cliff" | "tree_row" | "ridge" | "arete" | "valley" | "earth_bank");
-    }
-    if get("waterway").is_some() {
-        return matches!(get("waterway"), Some("riverbank" | "dock" | "boatyard" | "dam" | "fuel"));
-    }
-    if get("railway").is_some() {
-        return get("railway") == Some("platform");
-    }
-    if get("man_made").is_some() {
-        return !matches!(get("man_made"), Some("pipeline" | "embankment" | "cutline" | "groyne" | "breakwater" | "pier"));
-    }
-    const KEYS: &[&str] = &[
-        "building", "building:part", "landuse", "leisure", "amenity", "shop", "tourism", "place", "aeroway",
-        "historic", "office", "craft", "healthcare", "military", "public_transport", "playground", "golf", "power",
-        "emergency", "club", "indoor", "water", "parking", "boundary",
-    ];
-    KEYS.iter().any(|k| tags.contains_key(*k)) && get("boundary").is_none()
+}
+
+/// On a road, rail or fence, a tag that describes the line itself and not
+/// something it surrounds: the values iD's line presets use under an area
+/// key, and access values (`emergency=yes`).
+fn along_the_line(k: &str, v: &str) -> bool {
+    matches!(v, "no" | "designated")
+        || matches!(
+            (k, v),
+            ("emergency", "yes")
+                | ("aeroway", "jet_bridge" | "parking_position" | "runway" | "taxiway")
+                | ("amenity", "bench" | "weighbridge")
+                | ("golf", "cartpath" | "hole" | "path")
+                | ("historic", "yes" | "ruins")
+                | ("indoor", "yes" | "corridor" | "wall")
+                | ("leisure", "slipway" | "track")
+                | ("military", "trench")
+                | ("power", "cable" | "line" | "minor_line" | "portal")
+                | ("tourism", "artwork" | "attraction")
+        )
 }
 
 /// iD's area colours: (1 px stroke, inner band fill).
@@ -1060,7 +1074,8 @@ pub fn build_scoped(store: &Store, origin: [f64; 2], filter: &crate::features::F
     };
     for n in vertex_nodes {
         let all = store.parent_ways(n.id);
-        if all.is_empty() || !scope.vertex(all) {
+        // A point that only has link lines to it is drawn as a point, not a vertex.
+        if all.is_empty() || !scope.vertex(all) || filter.standalone(store, n.id) {
             continue;
         }
         parents.clear();
@@ -1576,5 +1591,76 @@ mod id_style_tests {
         s.merge_loaded(g);
         let geo = build(&s, [0.0, 0.0], &crate::features::Filter::default());
         assert!(geo.segs.iter().any(|s| s.color == hex(0x82b5fe)), "blue boundary casing");
+    }
+}
+
+#[cfg(test)]
+mod added_data_tests {
+    use super::*;
+
+    /// Data added on its own (a plugin's read of one feature) is drawn from
+    /// a copy of just those ways, which is cheap and leaves the rest out.
+    #[test]
+    fn a_scope_of_the_added_ways_draws_only_them() {
+        let road: Tags = [("highway".to_string(), "residential".to_string())].into_iter().collect();
+        let mut store = Store::new();
+        let n: Vec<Id> = (0..4).map(|i| store.add_node(0.0, i as f64 * 0.001, Tags::new())).collect();
+        let old = store.start_way(n[0], n[1]);
+        let new = store.start_way(n[2], n[3]);
+        store.set_tags(crate::osm::ERef::way(old), road.clone());
+        store.set_tags(crate::osm::ERef::way(new), road);
+        let filter = crate::features::Filter::default();
+        let all = build(&store, [0.0, 0.0], &filter).segs.len();
+        let scope = Scope { ways: [new].into_iter().collect(), live: true, ..Default::default() };
+        let added = build_scoped(&store, [0.0, 0.0], &filter, &scope).segs.len();
+        assert!(added > 0 && added < all, "{added} of {all}");
+    }
+}
+
+#[cfg(test)]
+mod ops_tests {
+    use super::*;
+
+    fn tags(kv: &[(&str, &str)]) -> Tags {
+        kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn one_area_tag_is_enough_whatever_else_is_there() {
+        for t in [
+            &[("amenity", "school"), ("barrier", "fence")][..],
+            &[("leisure", "playground"), ("barrier", "fence")],
+            &[("landuse", "grass"), ("barrier", "hedge")],
+            &[("building", "yes"), ("railway", "signal_box")],
+            &[("leisure", "nature_reserve"), ("boundary", "protected_area")],
+            &[("boundary", "protected_area")],
+        ] {
+            assert!(is_area(&tags(t)), "{t:?}");
+        }
+        for t in [
+            &[("barrier", "fence")][..],
+            &[("highway", "residential")],
+            &[("railway", "rail")],
+            &[("boundary", "administrative")],
+            &[("highway", "footway"), ("indoor", "yes")],
+            &[("highway", "service"), ("emergency", "yes")],
+            &[("highway", "service"), ("golf", "cartpath")],
+            &[("highway", "raceway"), ("leisure", "track")],
+            &[("building", "yes"), ("area", "no")],
+        ] {
+            assert!(!is_area(&tags(t)), "{t:?}");
+        }
+    }
+
+    #[test]
+    fn a_fenced_school_is_not_split() {
+        let mut s = crate::osm::Store::new();
+        let n: Vec<Id> = [(0.0, 0.0), (0.001, 0.0), (0.001, 0.001), (0.0, 0.001)].iter().map(|&(x, y)| s.add_node(x, y, Tags::new())).collect();
+        let w = s.start_way(n[0], n[1]);
+        for id in [n[2], n[3], n[0]] {
+            s.append_to_way(w, id);
+        }
+        s.set_tags(crate::osm::ERef::way(w), tags(&[("amenity", "school"), ("barrier", "fence")]));
+        assert!(s.split_candidates(n[0], None).is_empty());
     }
 }

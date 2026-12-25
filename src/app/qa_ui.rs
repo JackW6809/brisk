@@ -192,9 +192,21 @@ fn tiles_in(bbox: (f64, f64, f64, f64), z: u32) -> Vec<(u32, u32)> {
 fn links(text: &str) -> Vec<&str> {
     text.split(|c: char| c.is_whitespace() || c == '<' || c == '>' || c == '"')
         .filter(|w| w.starts_with("https://") || w.starts_with("http://"))
-        .map(|w| w.trim_end_matches(['.', ',', ')', ';', ':', '!', '?']))
+        .map(trim_link)
         .filter(|w| w.len() > "https://".len())
         .collect()
+}
+
+/// A link without the punctuation of the sentence around it. A closing
+/// bracket stays when the address itself opened it.
+fn trim_link(mut w: &str) -> &str {
+    loop {
+        let extra_bracket = w.ends_with(')') && w.matches(')').count() > w.matches('(').count();
+        if !(extra_bracket || w.ends_with(['.', ',', ';', ':', '!', '?'])) {
+            return w;
+        }
+        w = &w[..w.len() - 1];
+    }
 }
 
 /// An API date in this computer's format.
@@ -277,7 +289,7 @@ impl App {
             if notes_ok && self.mode == Mode::Browse && ctx.input(|i| i.modifiers.is_none() && i.key_pressed(Key::Num4)) {
                 self.qa_start_note();
             }
-            if self.qa.placing && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if self.qa.placing && self.esc_pressed(ctx) {
                 self.qa.placing = false;
                 self.status = "Cancelled the new note".into();
             }
@@ -603,7 +615,13 @@ impl App {
         self.qa.writing = true;
         self.qa.write_error = None;
         let (tx, ctx, gen, server, text) = (self.qa.tx.clone(), ctx.clone(), self.qa.gen, self.server_info().clone(), self.qa.draft.clone());
-        std::thread::spawn(move || {
+        let what = match (note, action) {
+            (None, _) => "a new note",
+            (_, notes::Action::Comment) => "a comment on a note",
+            (_, notes::Action::Close) => "the closing of a note",
+            (_, notes::Action::Reopen) => "the reopening of a note",
+        };
+        self.sends.run(what, move || {
             let result = match note {
                 Some(id) => notes::act(&server, id, action, &text),
                 None => notes::create(&server, at.0, at.1, &text),
@@ -617,7 +635,7 @@ impl App {
         self.qa.writing = true;
         self.qa.write_error = None;
         let (tx, ctx, gen) = (self.qa.tx.clone(), ctx.clone(), self.qa.gen);
-        std::thread::spawn(move || {
+        self.sends.run("an Osmose mark", move || {
             let result = osmose::mark(&id, done);
             let _ = tx.send(QaMsg::Marked { gen, id, done, result });
             crate::pacing::wake(&ctx);
@@ -707,7 +725,7 @@ impl App {
                 None => close = true,
             },
         }
-        if close || ui.input(|i| i.key_pressed(Key::Escape)) && !ui.ctx().wants_keyboard_input() {
+        if close || self.esc_pressed(ui.ctx()) {
             self.qa_close();
         }
         true
@@ -907,7 +925,7 @@ impl App {
     fn qa_select(&mut self, refs: Vec<ERef>, at: (f64, f64)) {
         self.qa_close();
         if refs.iter().all(|r| self.store.cur.get(*r).is_some()) {
-            self.set_selection(refs);
+            self.select_listed(refs);
             return;
         }
         self.cam.center = project(at.0, at.1);
@@ -947,5 +965,112 @@ mod tests {
         if let Some(old) = Instant::now().checked_sub(RETRY) {
             assert!(TileState::Failed(old).due());
         }
+    }
+}
+
+#[cfg(test)]
+mod layers_tests {
+    use super::*;
+
+    #[test]
+    fn a_links_own_closing_bracket_is_kept() {
+        let wiki = "https://en.wikipedia.org/wiki/Ironbridge_(town)";
+        assert_eq!(links(wiki), vec![wiki]);
+        assert_eq!(links(&format!("(see {wiki}).")), vec![wiki]);
+        assert_eq!(links("(at https://a.example/b)"), vec!["https://a.example/b"]);
+    }
+
+    #[test]
+    fn the_first_esc_only_leaves_the_note_text() {
+        let mut app = super::super::test_app();
+        app.qa.open = Some(Open::NewNote(-0.1, 51.5));
+        app.qa.draft = "A gate here".into();
+        let ctx = egui::Context::default();
+        let frame = |app: &mut App, key: Option<Key>| {
+            let events = key
+                .map(|key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE })
+                .into_iter()
+                .collect();
+            let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    app.qa_panel(ui);
+                });
+                app.typing = ctx.wants_keyboard_input();
+            });
+        };
+        // Tab to the text box.
+        for _ in 0..6 {
+            if app.typing {
+                break;
+            }
+            frame(&mut app, Some(Key::Tab));
+            frame(&mut app, None);
+        }
+        assert!(app.typing, "the text box has the keys");
+        frame(&mut app, Some(Key::Escape));
+        assert!(app.qa.open.is_some() && app.qa.draft == "A gate here");
+        frame(&mut app, None);
+        frame(&mut app, Some(Key::Escape));
+        assert!(app.qa.open.is_none());
+    }
+}
+
+#[cfg(test)]
+mod quit_sends_tests {
+    use super::*;
+    use eframe::App as _;
+    use std::time::Duration;
+
+    const NOTE: &str = r#"{"type":"Feature","geometry":{"type":"Point","coordinates":[-0.1,51.5]},"properties":{"id":7,"status":"open","comments":[]}}"#;
+
+    /// A signed-in app on a local server that takes `delay` to answer.
+    fn app_with_slow_server(delay: Duration) -> App {
+        let (url, _) = crate::test_support::fake_server(move |_| {
+            std::thread::sleep(delay);
+            ("200 OK", "application/json", NOTE)
+        });
+        let mut app = super::super::test_app();
+        app.servers[app.server] = crate::osm::api::Server { name: "Test".into(), url, token: Some("test".into()), ..Default::default() };
+        app.api = crate::osm::api::Api::new(app.servers[app.server].clone());
+        app
+    }
+
+    fn comment(app: &mut App) {
+        app.qa.draft = "Gate is locked".into();
+        app.qa_write(&egui::Context::default(), Some(7), notes::Action::Comment, (0.0, 0.0));
+    }
+
+    #[test]
+    fn a_quit_waits_for_a_note_whose_reply_comes_late() {
+        let mut app = app_with_slow_server(Duration::from_millis(300));
+        comment(&mut app);
+        app.on_exit(None);
+        assert!(matches!(app.qa.rx.try_recv(), Ok(QaMsg::Note { result: Ok(_), .. })));
+    }
+
+    #[test]
+    fn a_quit_gives_up_at_the_deadline_and_names_the_send() {
+        let mut app = app_with_slow_server(Duration::from_millis(1500));
+        comment(&mut app);
+        let t = Instant::now();
+        assert_eq!(app.finish_sending(t + Duration::from_millis(100)), ["a comment on a note"]);
+        assert!(t.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_quit_with_nothing_being_sent_does_not_wait() {
+        let mut app = super::super::test_app();
+        let t = Instant::now();
+        assert!(app.finish_sending(t + Duration::from_secs(20)).is_empty());
+        assert!(t.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_quit_waits_for_a_note_whose_pane_was_reset() {
+        let mut app = app_with_slow_server(Duration::from_millis(300));
+        comment(&mut app);
+        app.qa.clear();
+        app.on_exit(None);
+        assert!(matches!(app.qa.rx.try_recv(), Ok(QaMsg::Note { result: Ok(_), .. })));
     }
 }

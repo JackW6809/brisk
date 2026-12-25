@@ -67,9 +67,7 @@ impl App {
                                     remove = Some(i);
                                 }
                                 if let Some(new_role) = self.role_box(ui, rel.id, i, &m.role, enabled) {
-                                    let mut rel2 = rel.clone();
-                                    rel2.members[i].role = new_role;
-                                    new_rel = Some(rel2);
+                                    new_rel = with_role(&self.store, rel.id, i, new_role);
                                 }
                             });
                         });
@@ -109,9 +107,7 @@ impl App {
                                     remove_member = Some((rel.id, i));
                                 }
                                 if let Some(role) = self.role_box(ui, rel.id, i, &m.role, enabled) {
-                                    let mut rel2 = rel.clone();
-                                    rel2.members[i].role = role;
-                                    new_rel = Some(rel2);
+                                    new_rel = with_role(&self.store, rel.id, i, role);
                                 }
                             });
                         });
@@ -188,7 +184,7 @@ impl App {
                 if sel.kind != Kind::Relation {
                     self.zoom_to(sel, view);
                 }
-                self.selected = Some(sel);
+                self.select_listed(vec![sel]);
             }
         }
     }
@@ -205,6 +201,14 @@ impl App {
         }
         None
     }
+}
+
+/// The relation with a member's role changed, made from the stored one:
+/// the panel's own copy can be older than an edit made in this same frame.
+fn with_role(store: &crate::osm::Store, rel: Id, member: usize, role: String) -> Option<crate::osm::Relation> {
+    let mut rel = store.cur.relations.get(&rel)?.clone();
+    rel.members.get_mut(member)?.role = role;
+    Some(rel)
 }
 
 /// Where a way joining a relation goes (iD's actionAddMember "sensible
@@ -268,5 +272,26 @@ mod tests {
         // Reversed member ways work too.
         let rev = |w: Id| ends(w).map(|(a, b)| (b, a));
         assert_eq!(member_insert_index(&[m(3), m(2), m(1)], (9, 10), rev), 3);
+    }
+}
+
+#[cfg(test)]
+mod inspector_fix_tests {
+    use super::*;
+
+    #[test]
+    fn a_role_change_keeps_a_tag_change_made_just_before() {
+        let mut store = crate::osm::Store::new();
+        let node = store.add_node(0.0, 0.0, Tags::new());
+        let id = store.new_id();
+        let r = ERef::relation(id);
+        let members = vec![crate::osm::Member { kind: Kind::Node, id: node, role: String::new() }];
+        let rel = crate::osm::Relation { id, version: 0, members, tags: Tags::new() };
+        store.commit("New relation", vec![(r, Some(Entity::Relation(rel)))]);
+        // The panel copied the relation here; then a field changed a tag.
+        let tags: Tags = [("type".to_string(), "route".to_string())].into_iter().collect();
+        store.set_tags(r, tags.clone());
+        let new = with_role(&store, id, 0, "stop".into()).unwrap();
+        assert_eq!((new.tags, new.members[0].role.as_str()), (tags, "stop"));
     }
 }

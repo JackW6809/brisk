@@ -130,7 +130,7 @@ impl App {
         let not_visible = |op: Op| format!("This can't be {} because not enough of it is currently visible.", op.verb());
         let mut out = Vec::new();
         let way = (r.kind == Kind::Way).then(|| self.store.cur.ways.get(&r.id)).flatten();
-        let vertex = r.kind == Kind::Node && !self.store.parent_ways(r.id).is_empty();
+        let vertex = r.kind == Kind::Node && !self.features.standalone(&self.store, r.id);
         let tags = self.store.cur.get(r).map(|e| e.tags().clone()).unwrap_or_default();
 
         if let Some(w) = way {
@@ -160,7 +160,12 @@ impl App {
             } else if way.is_some_and(|w| w.nodes.iter().any(|n| !self.store.cur.nodes.contains_key(n))) {
                 Some("This can't be disconnected because not all of it has loaded.".into())
             } else if breaks.is_some() {
-                Some("These features can't be disconnected because it would damage a turn restriction.".into())
+                let restriction = breaks.and_then(|r| self.store.cur.relations.get(&r)).and_then(|r| r.tags.get("type")).is_some_and(|t| t.starts_with("restriction"));
+                Some(if restriction {
+                    "These features can't be disconnected because it would damage a turn restriction.".into()
+                } else {
+                    "These features can't be disconnected because they connect members of a relation.".into()
+                })
             } else if big {
                 Some(not_visible(Op::Disconnect))
             } else {
@@ -189,6 +194,7 @@ impl App {
         if let Some(w) = way {
             if !w.is_closed() && w.nodes.len() >= 3 {
                 let disabled = match self.store.bend_of(r.id) {
+                    None if self.store.meets_itself(r.id) => Some("This can't be straightened because it meets itself.".into()),
                     Some(b) if b > 0.2 => Some("This can't be straightened because it bends too much.".into()),
                     Some(b) if b < 1e-6 => Some("This can't be made more straight than it already is.".into()),
                     _ if big => Some(not_visible(Op::Straighten)),
@@ -229,8 +235,14 @@ impl App {
             None
         };
         out.push(Item { op: Op::Delete, disabled, tip: "Delete this permanently." });
+        // A fixed shape (and a point on one) is never rewired.
+        if let Some(why) = self.dataset().and_then(|d| crate::dataset::shape_locked_why(d.as_ref(), &self.store, r)) {
+            for it in out.iter_mut().filter(|i| matches!(i.op, Op::Circularize | Op::Square | Op::Disconnect | Op::Extract | Op::Split | Op::Straighten | Op::Reverse | Op::Copy)) {
+                it.disabled = Some(why.to_string());
+            }
+        }
         // The end point of a read-only way stays.
-        if let Some(why) = self.delete_read_only_why(r) {
+        if let Some(why) = self.delete_blocked_why(r) {
             for it in out.iter_mut().filter(|i| i.op == Op::Delete) {
                 it.disabled = Some(why.to_string());
             }
@@ -249,6 +261,8 @@ impl App {
         if op == Op::SelectSame {
             return self.select_similar(r, super::select_similar::SelectAsk::Same);
         }
+        // A dragged node goes back first: the operation may remove it.
+        self.cancel_drag();
         self.finish_move(false);
         if let Some(lock) = self.save_block() {
             self.status = lock.geometry;
@@ -345,9 +359,12 @@ impl App {
     pub(super) fn draw_menu(&mut self, ctx: &egui::Context) {
         let Some(m) = &self.menu else { return };
         let still_selected = if m.multi { self.selected.is_none() && self.multi.contains(&m.target) } else { self.selected == Some(m.target) };
-        if m.view != (self.cam.center, self.cam.zoom) || !still_selected || self.store.cur.get(m.target).is_none() {
+        // Points on the move change the map in every frame, and each change
+        // has the items worked out again, which is slow for a long way.
+        let moving = self.drag.is_some() || self.panning || self.moving.is_some();
+        if moving || m.view != (self.cam.center, self.cam.zoom) || !still_selected || self.store.cur.get(m.target).is_none() {
             if std::env::var_os("BRISK_DEBUG_MENU").is_some() {
-                println!("MENU closed: view moved {} / selection changed {}", m.view != (self.cam.center, self.cam.zoom), self.selected != Some(m.target));
+                println!("MENU closed: dragging {moving} / view moved {} / selection changed {}", m.view != (self.cam.center, self.cam.zoom), self.selected != Some(m.target));
             }
             self.menu = None;
             return;
@@ -391,5 +408,67 @@ impl App {
             }
             self.menu = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod menu_drag_tests {
+    use crate::app::held_input::panel_harness::Window;
+    use crate::app::*;
+    use eframe::egui::{Event, PointerButton, Pos2};
+
+    /// A selected building with its right-click menu open on its first
+    /// corner, and where that corner is on screen.
+    fn menu_open() -> (Window, Id, Pos2) {
+        let mut app = test_app();
+        let ids: Vec<Id> = [(-0.1, 51.5), (-0.0999, 51.5), (-0.0999, 51.50006), (-0.1, 51.50006)].iter().map(|&(x, y)| app.store.add_node(x, y, Tags::new())).collect();
+        let way = app.store.start_way(ids[0], ids[1]);
+        for &id in &[ids[2], ids[3], ids[0]] {
+            app.store.append_to_way(way, id);
+        }
+        let mut w = Window::new(app);
+        let n = &w.app.store.cur.nodes[&ids[0]];
+        let p = w.app.cam.to_screen(crate::geo::project(n.lon, n.lat), w.map);
+        let right = |pressed| Event::PointerButton { pos: p, button: PointerButton::Secondary, pressed, modifiers: Default::default() };
+        w.frame(vec![Event::PointerMoved(p)]);
+        w.frame(vec![right(true)]);
+        w.frame(vec![right(false)]);
+        w.frame(vec![]);
+        assert!(w.app.menu.is_some(), "no menu");
+        (w, ids[0], p)
+    }
+
+    fn drag(w: &mut Window, from: Pos2) {
+        w.frame(vec![Event::PointerMoved(from)]);
+        w.frame(vec![Window::button(from, true)]);
+        for step in 1..4 {
+            w.frame(vec![Event::PointerMoved(from - egui::vec2(20.0 * step as f32, 0.0))]);
+        }
+    }
+
+    #[test]
+    fn dragging_a_point_closes_the_menu() {
+        let (mut w, node, p) = menu_open();
+        // The menu opens below and right of the click, so the point is free.
+        drag(&mut w, p);
+        assert!(w.app.drag.as_ref().is_some_and(|d| d.node == node), "the point wasn't dragged");
+        assert!(w.app.menu.is_none());
+    }
+
+    #[test]
+    fn panning_by_dragging_closes_the_menu() {
+        let (mut w, _, p) = menu_open();
+        drag(&mut w, p - egui::vec2(150.0, 150.0));
+        assert!(w.app.panning, "the map wasn't panned");
+        assert!(w.app.menu.is_none());
+    }
+
+    #[test]
+    fn moving_by_key_closes_the_menu() {
+        let (mut w, node, _) = menu_open();
+        w.app.start_move(ERef::node(node));
+        w.frame(vec![]);
+        assert!(w.app.moving.is_some());
+        assert!(w.app.menu.is_none());
     }
 }

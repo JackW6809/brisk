@@ -10,6 +10,7 @@
 //! between the two halves of a dual carriageway). [`far_legs`] finds the
 //! road ends reached that way and [`cycle_via`] cycles those turns.
 
+use std::collections::BTreeMap;
 use crate::geo::{ground_factor, project};
 use crate::osm::model::*;
 use crate::osm::store::Store;
@@ -169,7 +170,9 @@ pub fn legs(store: &Store, node: Id, reach: f64) -> Vec<Leg> {
                 let with_order = first_step == 1;
                 let can_exit = dir == 0 || (dir == 1) == with_order;
                 let can_enter = dir == 0 || (dir == 1) != with_order;
-                let through = if closed { i != 0 } else { i > 0 && i + 1 < len };
+                // Anywhere on the way, not just on this pass: a loop that
+                // ends where it began to branch off still runs through.
+                let through = w.nodes[1..len - 1].contains(&node);
                 out.push(Leg {
                     way: wid,
                     neighbour,
@@ -416,12 +419,67 @@ fn overridden(store: &Store, new: &Tags, old: Id) -> bool {
     !timed(new) && !timed(&old.tags) && exempt(new).is_subset(&exempt(&old.tags))
 }
 
+const SPLIT_FIRST: &str = "Split this road here first: it carries on through this junction, so a rule on it covers more than one turn.";
+
+/// Splits `ways` at `node` until none of them runs through it (a way can
+/// pass the same node more than once), adding the new parts to `ways`.
+fn split_through(store: &mut Store, node: Id, ways: &mut Vec<Id>) {
+    loop {
+        let inner = |w: &Way| !w.is_closed() && w.nodes.len() > 2 && w.nodes[1..w.nodes.len() - 1].contains(&node);
+        let open: Vec<Id> = ways.iter().copied().filter(|w| store.cur.ways.get(w).is_some_and(inner)).collect();
+        let new = if open.is_empty() { Vec::new() } else { store.split_ways_at(node, Some(&open)) };
+        if new.is_empty() {
+            return;
+        }
+        ways.extend(new);
+    }
+}
+
+/// A closed way that starts and ends at `node` and takes traffic both ways:
+/// its two arms there are one road, so a rule on one covers both. On a
+/// one-way loop (a roundabout) only one arm can be meant.
+fn two_way_loop_at(w: &Way, node: Id) -> bool {
+    // A real loop: out and back along one stretch has no arms to tell apart.
+    let real = || w.nodes.iter().collect::<std::collections::BTreeSet<_>>().len() >= 3;
+    w.is_closed() && w.nodes.first() == Some(&node) && oneway_dir(&w.tags) == 0 && real()
+}
+
+/// The leg `l` as it is in `now`, after splits: on its own way if that
+/// still has it, else on one of the `parts` split off that way. Another road
+/// along the same segment is not it.
+fn same_leg<'a>(now: &'a [Leg], l: &Leg, parts: &[Id], usable: impl Fn(&Leg) -> bool) -> Option<&'a Leg> {
+    let on = |way: &dyn Fn(Id) -> bool| now.iter().find(|n| n.neighbour == l.neighbour && way(n.way) && usable(n));
+    on(&|w| w == l.way).or_else(|| on(&|w| parts.contains(&w)))
+}
+
+/// Cuts the road of leg `l` at `node` if it is such a loop, adding the new
+/// part to `parts`.
+fn cut_loop(store: &mut Store, node: Id, l: &Leg, parts: &mut Vec<Id>) {
+    let now = legs(store, node, 1.0);
+    let Some(way) = same_leg(&now, l, parts, |_| true).map(|n| n.way) else { return };
+    if store.cur.ways.get(&way).is_some_and(|w| two_way_loop_at(w, node)) {
+        parts.extend(store.split_ways_at(node, Some(&[way])));
+    }
+}
+
+/// A U-turn on a stretch run out and back, anywhere along the road. That is
+/// no loop, and the road is left whole for it, though it runs through.
+fn stub_u_turn(store: &Store, node: Id, from: &Leg, to: &Leg) -> bool {
+    let back = [node, from.neighbour, node];
+    from.way == to.way && from.neighbour == to.neighbour && store.cur.ways.get(&from.way).is_some_and(|w| w.nodes.windows(3).any(|n| n == back))
+}
+
 /// Moves the turn from `from` to `to` on one step (allowed → no → only →
 /// allowed) as one undo step. Returns a status line.
 pub fn cycle(store: &mut Store, node: Id, from: &Leg, to: &Leg) -> Result<String, String> {
     let rules = rules(store, node);
+    let whole = stub_u_turn(store, node, from, to);
+    let through = |l: &Leg| l.through && !whole;
     match junction_turn(store, node, &rules, from, to) {
         Turn::Implied(_) => Err("Already blocked: another turn from this road is the only one allowed. Click that turn to change it.".into()),
+        // An existing rule on a road that was never split (imported data):
+        // it shows on both sides, so don't change it from either.
+        Turn::No(_) | Turn::Only(_) if through(from) || through(to) => Err(SPLIT_FIRST.into()),
         Turn::No(id) => {
             // A via-way only_ rule from this road that leaves by another way
             // would contradict an only turn here.
@@ -438,21 +496,22 @@ pub fn cycle(store: &mut Store, node: Id, from: &Leg, to: &Leg) -> Result<String
             // only when that is safe: every vehicle an old rule binds must be
             // bound by the new one (its `except` covers the new one's), and
             // the new rule must hold at all times.
-            let mut changes: Vec<_> = rules
-                .iter()
-                .filter(|r| r.from == from.way && r.id != id && overridden(store, &rel.tags, r.id))
-                .map(|r| (ERef::relation(r.id), None))
-                .collect();
-            let gone: Vec<Id> = changes.iter().map(|(e, _)| e.id).chain(std::iter::once(id)).collect();
+            let replaced: Vec<Id> = rules.iter().filter(|r| r.from == from.way && r.id != id && overridden(store, &rel.tags, r.id)).map(|r| r.id).collect();
+            let gone: Vec<Id> = replaced.iter().copied().chain(std::iter::once(id)).collect();
             if let Some(c) = conflict(store, &only, &[from.way, node, to.way], &gone) {
                 return Err(conflict_error(store, c));
             }
-            changes.push((ERef::relation(id), Some(Entity::Relation(rel))));
+            let mut changes = vec![(ERef::relation(id), Some(Entity::Relation(rel)))];
+            for r in replaced {
+                store.drop_relation_changes(r, &mut changes);
+            }
             store.commit("Change turn restriction", changes);
             Ok(format!("{} from {} to {}", kind_label(&only), from.name, to.name))
         }
         Turn::Only(id) => {
-            store.commit("Remove turn restriction", vec![(ERef::relation(id), None)]);
+            let mut changes = Vec::new();
+            store.drop_relation_changes(id, &mut changes);
+            store.commit("Remove turn restriction", changes);
             Ok(format!("Turn from {} to {} allowed again", from.name, to.name))
         }
         Turn::Allowed => {
@@ -468,17 +527,28 @@ pub fn cycle(store: &mut Store, node: Id, from: &Leg, to: &Leg) -> Result<String
                 return Err(format!("A restriction through the next roads ({}) needs this turn. Change or remove that one first.", kind_label(&r.kind)));
             }
             let kind = infer(from, to);
-            let mut split: Vec<Id> = [from, to].iter().filter(|l| l.through).map(|l| l.way).collect();
-            split.dedup();
-            let did_split = !split.is_empty() && !store.split_ways_at(node, Some(&split)).is_empty();
-            // After a split the leg's way may have a new id; find it by its neighbour.
-            let now = legs(store, node, 1.0);
-            let find = |l: &Leg| now.iter().find(|n| n.neighbour == l.neighbour && (n.way == l.way || did_split)).map(|n| n.way);
-            let (Some(f), Some(t)) = (find(from), find(to)) else {
-                if did_split {
-                    store.undo();
-                    store.redo.clear();
+            let steps = store.undo.len();
+            // The splits below clear redo; a refusal puts it back.
+            let redo = store.redo.clone();
+            // The ids each leg's road goes by; one list if it is one way.
+            let mut parts = BTreeMap::new();
+            for l in [from, to] {
+                let ids = parts.entry(l.way).or_insert_with(|| vec![l.way]);
+                if through(l) {
+                    split_through(store, node, ids);
                 }
+            }
+            for l in [from, to].into_iter().filter(|_| !whole) {
+                cut_loop(store, node, l, parts.entry(l.way).or_default());
+            }
+            // After a split the leg's way may have a new id.
+            let now = legs(store, node, 1.0);
+            let find = |l: &Leg| same_leg(&now, l, &parts[&l.way], |n| !n.closed_through).map(|n| n.way);
+            let (Some(f), Some(t)) = (find(from), find(to)) else {
+                while store.undo.len() > steps {
+                    store.undo();
+                }
+                store.redo = redo;
                 return Err("Could not find the roads after splitting".into());
             };
             let id = store.new_id();
@@ -493,7 +563,7 @@ pub fn cycle(store: &mut Store, node: Id, from: &Leg, to: &Leg) -> Result<String
                 tags: [("type", "restriction"), ("restriction", kind)].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             };
             store.commit("Add turn restriction", vec![(ERef::relation(id), Some(Entity::Relation(rel)))]);
-            if did_split {
+            while store.undo.len() > steps + 1 {
                 store.merge_last_two("Add turn restriction");
             }
             Ok(format!("{} from {} to {}", kind_label(kind), from.name, to.name))
@@ -787,6 +857,7 @@ pub fn cycle_via(store: &mut Store, node: Id, from: &Leg, far: &FarLeg) -> Resul
     };
     match via_turn(store, node, from, far) {
         Turn::Implied(_) => Err("Already blocked by another restriction from this road. Change that one first.".into()),
+        Turn::No(_) | Turn::Only(_) if from.through => Err(SPLIT_FIRST.into()),
         Turn::No(id) => {
             let only = infer_via(from, &far.leg).replacen("no_", "only_", 1);
             let mut rel = store.cur.relations[&id].clone();
@@ -828,13 +899,17 @@ pub fn cycle_via(store: &mut Store, node: Id, from: &Leg, far: &FarLeg) -> Resul
             if let Some(c) = conflict(store, &only, &route(&ways, &junctions), &gone) {
                 return Err(conflict_error(store, c));
             }
-            let mut changes: Vec<_> = others.iter().map(|r| (ERef::relation(r.id), None)).collect();
-            changes.push((ERef::relation(id), Some(Entity::Relation(rel))));
+            let mut changes = vec![(ERef::relation(id), Some(Entity::Relation(rel)))];
+            for r in &others {
+                store.drop_relation_changes(r.id, &mut changes);
+            }
             store.commit("Change turn restriction", changes);
             Ok(format!("{} from {} via {} to {}", kind_label(&only), from.name, via_name(store), far.leg.name))
         }
         Turn::Only(id) => {
-            store.commit("Remove turn restriction", vec![(ERef::relation(id), None)]);
+            let mut changes = Vec::new();
+            store.drop_relation_changes(id, &mut changes);
+            store.commit("Remove turn restriction", changes);
             Ok(format!("Turn from {} via {} to {} allowed again", from.name, via_name(store), far.leg.name))
         }
         Turn::Allowed => {
@@ -857,22 +932,22 @@ pub fn cycle_via(store: &mut Store, node: Id, from: &Leg, far: &FarLeg) -> Resul
                 return Err(conflict_error(store, c));
             }
             let steps = store.undo.len();
-            let mut split_any = false;
+            let redo = store.redo.clone();
+            // As at a junction. From and to may be one way, split already.
+            let mut parts = BTreeMap::new();
             for (l, at) in [(from, node), (&far.leg, far.junction)] {
+                let ids = parts.entry(l.way).or_insert_with(|| vec![l.way]);
                 if l.through {
-                    // The way may have been split already, if from and to are one way.
-                    let way = legs(store, at, 1.0).into_iter().find(|n| n.neighbour == l.neighbour).map(|n| n.way).unwrap_or(l.way);
-                    split_any |= !store.split_ways_at(at, Some(&[way])).is_empty();
+                    split_through(store, at, ids);
                 }
+                cut_loop(store, at, l, ids);
             }
-            let find = |store: &Store, l: &Leg, at: Id| {
-                legs(store, at, 1.0).into_iter().find(|n| n.neighbour == l.neighbour && (n.way == l.way || split_any)).map(|n| n.way)
-            };
+            let find = |store: &Store, l: &Leg, at: Id| same_leg(&legs(store, at, 1.0), l, &parts[&l.way], |n| !n.closed_through).map(|n| n.way);
             let (Some(f), Some(t)) = (find(store, from, node), find(store, &far.leg, far.junction)) else {
                 while store.undo.len() > steps {
                     store.undo();
                 }
-                store.redo.clear();
+                store.redo = redo;
                 return Err("Could not find the roads after splitting".into());
             };
             let id = store.new_id();
@@ -1684,5 +1759,265 @@ mod tests {
         let line = [[-500.0, 0.0], [-100.0, 0.0], [-5.0, 0.0], [5.0, 0.0], [100.0, 0.0], [500.0, 0.0]];
         assert_eq!(trim_near(&line, 10.0), &line[1..5]);
         assert!(trim_near(&line[..2], 10.0).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::*;
+
+    /// Residential roads over nodes given as (id, east, north) in ~10 m.
+    fn store(nodes: &[(Id, f64, f64)], ways: &[(Id, &[Id])]) -> Store {
+        let mut g = Graph::default();
+        for &(id, x, y) in nodes {
+            g.put(Entity::Node(Node { id, version: 1, lon: x * 1e-4, lat: y * 1e-4, tags: Tags::new() }));
+        }
+        for &(id, n) in ways {
+            let tags = [("highway".to_string(), "residential".to_string())].into_iter().collect();
+            g.put(Entity::Way(Way { id, version: 1, nodes: n.to_vec(), tags }));
+        }
+        let mut s = Store::new();
+        s.merge_loaded(g);
+        s
+    }
+
+    fn leg(s: &Store, node: Id, neighbour: Id) -> Leg {
+        legs(s, node, 40.0).into_iter().find(|l| l.neighbour == neighbour).unwrap()
+    }
+
+    #[test]
+    fn a_rule_on_an_unsplit_road_is_not_changed_from_the_diagram() {
+        // 20 runs west (2) to east (3) through 1; 12 comes from the south (4).
+        let mut s = store(&[(1, 0.0, 0.0), (2, -10.0, 0.0), (3, 10.0, 0.0), (4, 0.0, -10.0)], &[(20, &[2, 1, 3]), (12, &[4, 1])]);
+        for kind in ["no_left_turn", "only_left_turn"] {
+            let members = [(Kind::Way, 12, "from"), (Kind::Node, 1, "via"), (Kind::Way, 20, "to")]
+                .map(|(kind, id, role)| Member { kind, id, role: role.into() })
+                .to_vec();
+            let tags = [("type", "restriction"), ("restriction", kind)].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            let rel = Relation { id: 90, version: 1, members, tags };
+            s.commit("test", vec![(ERef::relation(90), Some(Entity::Relation(rel.clone())))]);
+            let (from, east) = (leg(&s, 1, 4), leg(&s, 1, 3));
+            assert!(cycle(&mut s, 1, &from, &east).unwrap_err().starts_with("Split this road here first"), "{kind}");
+            assert_eq!(s.cur.relations[&90], rel);
+        }
+    }
+
+    #[test]
+    fn a_road_that_also_passes_the_junction_is_split_before_a_new_rule() {
+        // A cul-de-sac with a loop drawn as one way: 2 → N(1) → 3 → 4 → 5 → N,
+        // and another road from 6 meeting it at N.
+        let nodes = [(1, 0.0, 0.0), (2, -10.0, 0.0), (3, 5.0, 5.0), (4, 10.0, 0.0), (5, 5.0, -5.0), (6, 0.0, -10.0)];
+        for arm in [5, 3, 2] {
+            let mut s = store(&nodes, &[(20, &[2, 1, 3, 4, 5, 1]), (12, &[6, 1])]);
+            let (from, to) = (leg(&s, 1, 6), leg(&s, 1, arm));
+            assert!(to.through, "arm {arm}");
+            cycle(&mut s, 1, &from, &to).unwrap();
+            for w in s.cur.ways.values() {
+                assert!(!w.nodes[1..w.nodes.len() - 1].contains(&1), "still through: {:?}", w.nodes);
+            }
+            // The loop's two arms are two roads now: the rule is on one.
+            if arm != 2 {
+                let (from, rest) = (leg(&s, 1, 6), leg(&s, 1, 8 - arm));
+                assert_eq!(junction_turn(&s, 1, &rules(&s, 1), &from, &rest), Turn::Allowed, "arm {arm}");
+            }
+            let other = if arm == 2 { 3 } else { 2 };
+            let (from, other) = (leg(&s, 1, 6), leg(&s, 1, other));
+            assert_eq!(junction_turn(&s, 1, &rules(&s, 1), &from, &other), Turn::Allowed, "arm {arm}");
+            s.undo();
+            assert_eq!(s.cur.ways.len(), 2, "one undo step");
+        }
+    }
+}
+
+#[cfg(test)]
+mod loop_rule_tests {
+    use super::*;
+
+    const NODES: [(Id, f64, f64); 7] = [(1, 0.0, 0.0), (2, -10.0, 0.0), (3, 5.0, 5.0), (4, 10.0, 0.0), (5, 5.0, -5.0), (6, 0.0, -2.0), (7, 0.0, -12.0)];
+
+    fn store(ways: &[(Id, &[Id])], loop_tags: &[(&str, &str)]) -> Store {
+        let mut g = Graph::default();
+        for (id, x, y) in NODES {
+            g.put(Entity::Node(Node { id, version: 1, lon: x * 1e-4, lat: y * 1e-4, tags: Tags::new() }));
+        }
+        for &(id, n) in ways {
+            let mut tags: Tags = [("highway".to_string(), "residential".to_string())].into_iter().collect();
+            if id == 20 {
+                tags.extend(loop_tags.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+            }
+            g.put(Entity::Way(Way { id, version: 1, nodes: n.to_vec(), tags }));
+        }
+        let mut s = Store::new();
+        s.merge_loaded(g);
+        s
+    }
+
+    fn leg(s: &Store, node: Id, neighbour: Id) -> Leg {
+        legs(s, node, 40.0).into_iter().find(|l| l.neighbour == neighbour).unwrap()
+    }
+
+    fn turn_to(s: &Store, arm: Id) -> Turn {
+        junction_turn(s, 1, &rules(s, 1), &leg(s, 1, 6), &leg(s, 1, arm))
+    }
+
+    #[test]
+    fn a_rule_on_one_arm_of_a_loop_leaves_the_other() {
+        for way in [&[2, 1, 3, 4, 5, 1][..], &[1, 3, 4, 5, 1]] {
+            for (arm, other) in [(5, 3), (3, 5)] {
+                let mut s = store(&[(20, way), (12, &[6, 1])], &[]);
+                let before = s.cur.ways.clone();
+                let (from, to) = (leg(&s, 1, 6), leg(&s, 1, arm));
+                cycle(&mut s, 1, &from, &to).unwrap();
+                assert!(matches!(turn_to(&s, arm), Turn::No(_)), "{way:?} arm {arm}");
+                assert_eq!(turn_to(&s, other), Turn::Allowed, "{way:?} arm {arm}");
+                assert_eq!(s.undo.len(), 1);
+                s.undo();
+                assert_eq!(s.cur.ways, before);
+            }
+        }
+    }
+
+    #[test]
+    fn a_one_way_loop_and_a_roundabout_arent_cut() {
+        for tags in [&[("oneway", "yes")][..], &[("junction", "roundabout")]] {
+            let mut s = store(&[(20, &[1, 3, 4, 5, 1]), (12, &[6, 1])], tags);
+            let (from, to) = (leg(&s, 1, 6), leg(&s, 1, 3));
+            cycle(&mut s, 1, &from, &to).unwrap();
+            assert_eq!(s.cur.ways.len(), 2, "{tags:?}");
+        }
+    }
+
+    #[test]
+    fn a_rule_through_a_via_way_cuts_a_loop_too() {
+        // 7 → 6, then the via way 6 → 1 to the loop at 1; and back again.
+        for arm in [3, 5] {
+            let mut s = store(&[(20, &[1, 3, 4, 5, 1]), (12, &[6, 1]), (13, &[7, 6])], &[]);
+            let from = leg(&s, 6, 7);
+            let far = far_legs(&s, 6, 1, 40.0, &[]).into_iter().find(|f| f.leg.neighbour == arm).unwrap();
+            cycle_via(&mut s, 6, &from, &far).unwrap();
+            assert_eq!(s.cur.ways.len(), 4, "arm {arm}");
+            assert_eq!(s.undo.len(), 1);
+            let to = s.cur.relations.values().next().unwrap().members.iter().find(|m| m.role == "to").unwrap().id;
+            assert!(s.cur.ways[&to].nodes.contains(&arm), "arm {arm}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod turn_fix_tests {
+    use super::*;
+
+    fn store(nodes: &[(Id, f64, f64)], ways: &[(Id, &[Id], &[(&str, &str)])]) -> Store {
+        let mut g = Graph::default();
+        for &(id, lon, lat) in nodes {
+            g.put(Entity::Node(Node { id, version: 1, lon, lat, tags: Tags::new() }));
+        }
+        for &(id, n, t) in ways {
+            let tags = t.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            g.put(Entity::Way(Way { id, version: 1, nodes: n.to_vec(), tags }));
+        }
+        let mut s = Store::new();
+        s.merge_loaded(g);
+        s
+    }
+
+    fn leg(s: &Store, node: Id, way: Id, neighbour: Id) -> Leg {
+        legs(s, node, 30.0).into_iter().find(|l| l.way == way && l.neighbour == neighbour).unwrap()
+    }
+
+    #[test]
+    fn the_rule_stays_on_its_own_road_where_two_share_a_segment() {
+        let mut s = store(
+            &[(1, -2.4496870, 52.6801063), (2, -2.4498482, 52.6803193), (3, -2.4499779, 52.6802176), (5, -2.4498323, 52.6803154)],
+            &[(1, &[1, 3], &[("highway", "motorway")]), (2, &[5, 2, 3, 1], &[("highway", "service")])],
+        );
+        let n = s.insert_node(2, 2, -2.45, 52.6804744).unwrap();
+        let l = leg(&s, n, 2, 1);
+        assert!(l.through, "the road is split to add the rule");
+        cycle(&mut s, n, &l, &l).unwrap();
+        let rule = s.cur.relations.values().next().unwrap();
+        for m in rule.members.iter().filter(|m| m.kind == Kind::Way) {
+            assert_eq!(s.cur.ways[&m.id].tags["highway"], "service", "{}", m.role);
+        }
+    }
+
+    #[test]
+    fn a_turn_refused_after_splitting_keeps_redo() {
+        // The road loops through node 1 twice, so no split gives it legs.
+        let mut s = store(
+            &[(1, 0.0, 0.0), (2, -0.001, 0.0), (3, 0.0, 0.001), (4, 0.001, 0.0)],
+            &[(2, &[2, 1, 3, 1, 4, 1], &[("highway", "primary"), ("oneway", "yes")])],
+        );
+        s.add_node(1.0, 1.0, Tags::new());
+        s.undo();
+        let before = s.cur.ways.clone();
+        let (from, to) = (leg(&s, 1, 2, 2), leg(&s, 1, 2, 3));
+        assert_eq!(cycle(&mut s, 1, &from, &to), Err("Could not find the roads after splitting".into()));
+        assert_eq!((s.undo.len(), s.redo.len()), (0, 1));
+        assert_eq!(s.cur.ways, before);
+    }
+
+    /// Adds a relation with these relation members.
+    fn holder(s: &mut Store, members: &[Id]) -> Id {
+        let id = s.new_id();
+        let members = members.iter().map(|&m| Member { kind: Kind::Relation, id: m, role: String::new() }).collect();
+        s.commit("hold", vec![(ERef::relation(id), Some(Entity::Relation(Relation { id, version: 0, members, tags: Tags::new() })))]);
+        id
+    }
+
+    fn cross() -> Store {
+        let road: &[(&str, &str)] = &[("highway", "residential")];
+        store(
+            &[(1, 0.0, 0.0), (2, -0.001, 0.0), (3, 0.001, 0.0), (4, 0.0, -0.001)],
+            &[(10, &[2, 1], road), (11, &[1, 3], road), (12, &[4, 1], road)],
+        )
+    }
+
+    #[test]
+    fn a_rule_turned_off_leaves_the_relations_that_held_it() {
+        let mut s = cross();
+        let (from, to) = (leg(&s, 1, 10, 2), leg(&s, 1, 11, 3));
+        cycle(&mut s, 1, &from, &to).unwrap();
+        let rule = *s.cur.relations.keys().next().unwrap();
+        let other = holder(&mut s, &[rule, -100]);
+        let only_rule = holder(&mut s, &[rule]);
+        cycle(&mut s, 1, &from, &to).unwrap();
+        cycle(&mut s, 1, &from, &to).unwrap();
+        assert!(!s.cur.relations.contains_key(&rule));
+        assert_eq!(s.cur.relations[&other].members.iter().map(|m| m.id).collect::<Vec<_>>(), [-100]);
+        assert!(!s.cur.relations.contains_key(&only_rule), "left with no members");
+        s.undo();
+        assert_eq!(s.cur.relations[&other].members.len(), 2);
+    }
+
+    #[test]
+    fn a_rule_an_only_rule_replaces_leaves_them_too() {
+        let mut s = cross();
+        let (from, a, b) = (leg(&s, 1, 10, 2), leg(&s, 1, 11, 3), leg(&s, 1, 12, 4));
+        cycle(&mut s, 1, &from, &a).unwrap();
+        cycle(&mut s, 1, &from, &b).unwrap();
+        let replaced = s.cur.relations.values().find(|r| r.members.iter().any(|m| m.id == 12)).unwrap().id;
+        let other = holder(&mut s, &[replaced, -100]);
+        cycle(&mut s, 1, &from, &a).unwrap();
+        assert!(!s.cur.relations.contains_key(&replaced));
+        assert_eq!(s.cur.relations[&other].members.len(), 1);
+    }
+
+    #[test]
+    fn a_via_way_rule_turned_off_leaves_them_too() {
+        let road: &[(&str, &str)] = &[("highway", "residential")];
+        let mut s = store(
+            &[(1, 0.0, 0.0), (2, -0.001, 0.0), (6, 0.0001, 0.0), (7, 0.0001, 0.001)],
+            &[(10, &[2, 1], road), (11, &[1, 6], road), (12, &[6, 7], road)],
+        );
+        let from = leg(&s, 1, 10, 2);
+        let far = far_legs(&s, 1, 11, 40.0, &[]).remove(0);
+        cycle_via(&mut s, 1, &from, &far).unwrap();
+        let rule = *s.cur.relations.keys().next().unwrap();
+        let other = holder(&mut s, &[rule, -100]);
+        cycle_via(&mut s, 1, &from, &far).unwrap();
+        cycle_via(&mut s, 1, &from, &far).unwrap();
+        assert!(!s.cur.relations.contains_key(&rule));
+        assert_eq!(s.cur.relations[&other].members.len(), 1);
     }
 }

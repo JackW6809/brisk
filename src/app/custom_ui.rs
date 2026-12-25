@@ -93,7 +93,9 @@ fn is_url(s: &str) -> bool {
 
 /// The file name of a path or URL, for the pane and the parser.
 fn display_name(source: &str) -> String {
-    let s = source.split(['?', '#']).next().unwrap_or(source).trim_end_matches('/');
+    // Only an address has a query or fragment; a file name may hold either.
+    let s = if is_url(source) { source.split(['?', '#']).next().unwrap_or(source) } else { source };
+    let s = s.trim_end_matches('/');
     s.rsplit(['/', '\\']).next().filter(|n| !n.is_empty()).unwrap_or(source).to_string()
 }
 
@@ -466,5 +468,17 @@ mod tests {
         assert_eq!(display_name("https://example.com/x/data.geojson?v=2"), "data.geojson");
         assert!(supported(std::path::Path::new("/a/B.GPX")));
         assert!(!supported(std::path::Path::new("/a/b.png")));
+    }
+}
+
+#[cfg(test)]
+mod layers_tests {
+    use super::*;
+
+    #[test]
+    fn a_file_name_keeps_hash_and_question_marks() {
+        assert_eq!(display_name("/x/Ride #3.gpx"), "Ride #3.gpx");
+        assert_eq!(display_name("C:\\x\\why?.kml"), "why?.kml");
+        assert_eq!(display_name("https://a.example/t/ride.gpx?k=1#top"), "ride.gpx");
     }
 }

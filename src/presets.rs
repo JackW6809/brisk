@@ -4,7 +4,7 @@
 use crate::osm::Tags;
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Geom {
@@ -117,6 +117,12 @@ impl Field {
     }
 
     pub fn has_value(&self, tags: &Tags) -> bool {
+        // A multiCombo's key is a prefix ("diet:") no tag has by itself.
+        if self.kind == "multiCombo" {
+            if let Some(prefix) = &self.key {
+                return tags.keys().any(|k| k.starts_with(prefix));
+            }
+        }
         self.all_keys().iter().any(|k| tags.contains_key(*k))
     }
 
@@ -137,13 +143,16 @@ struct RawPreset {
     fields: Vec<String>,
     #[serde(default, rename = "moreFields")]
     more_fields: Vec<String>,
-    tags: HashMap<String, String>,
+    #[serde(default, deserialize_with = "in_order")]
+    tags: Vec<(String, String)>,
     #[serde(default, rename = "addTags")]
     add_tags: HashMap<String, String>,
     geometry: Vec<String>,
     icon: Option<String>,
     score: Option<f32>,
     searchable: Option<bool>,
+    /// Set on a deprecated preset: what replaces it.
+    replacement: Option<serde::de::IgnoredAny>,
     #[serde(rename = "locationSet")]
     location_set: Option<LocationSet>,
 }
@@ -194,6 +203,39 @@ pub struct Presets {
     /// The country being edited (crate::region), for regional presets such
     /// as highway/path/bicycle_foot, which iD only offers in some countries.
     pub country: Option<&'static str>,
+    /// The tags that can be a point, and those that can be a vertex (iD's
+    /// pointTags and vertexTags): the values by key, "*" for any.
+    point_tags: TagSet,
+    vertex_tags: TagSet,
+}
+
+type TagSet = HashMap<String, HashSet<String>>;
+
+/// Whether any one of `tags` is in `set` (iD's osmNodeGeometriesForTags).
+fn any_in(set: &TagSet, tags: &Tags) -> bool {
+    tags.iter().any(|(k, v)| set.get(k).is_some_and(|values| values.contains("*") || values.contains(v)))
+}
+
+/// A preset's tags in the order the file has them: iD counts a preset by
+/// its first.
+fn in_order<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<(String, String)>, D::Error> {
+    struct InOrder;
+    impl<'de> serde::de::Visitor<'de> for InOrder {
+        type Value = Vec<(String, String)>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a map of tags")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(tag) = map.next_entry()? {
+                out.push(tag);
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_map(InOrder)
 }
 
 impl Presets {
@@ -264,14 +306,24 @@ impl Presets {
         icons.extend(raw.icons);
         let mut list = Vec::with_capacity(raw.presets.len());
         let mut by_key: HashMap<String, Vec<u32>> = HashMap::new();
+        let (mut point_tags, mut vertex_tags) = (TagSet::new(), TagSet::new());
         for p in raw.presets {
-            let geometry = p.geometry.iter().filter_map(|g| Geom::parse(g)).collect();
+            let geometry: Vec<Geom> = p.geometry.iter().filter_map(|g| Geom::parse(g)).collect();
             let loc = p.location_set.unwrap_or_default();
             let i = list.len() as u32;
-            for k in p.tags.keys() {
+            for (k, _) in &p.tags {
                 by_key.entry(k.clone()).or_default().push(i);
             }
-            let mut tags: Vec<(String, String)> = p.tags.into_iter().collect();
+            // As iD: not the unsearchable or deprecated ones (brand
+            // presets aren't in the file).
+            if let Some((k, v)) = p.tags.first().filter(|_| p.searchable.unwrap_or(true) && p.replacement.is_none()) {
+                for (set, geom) in [(&mut point_tags, Geom::Point), (&mut vertex_tags, Geom::Vertex)] {
+                    if geometry.contains(&geom) {
+                        set.entry(k.clone()).or_default().insert(v.clone());
+                    }
+                }
+            }
+            let mut tags = p.tags;
             tags.sort();
             let mut terms = vec![p.name.to_lowercase()];
             terms.extend(p.terms);
@@ -298,7 +350,7 @@ impl Presets {
             .into_iter()
             .map(|(g, ids)| (g, ids.iter().filter_map(|id| by_id.get(id).copied()).collect()))
             .collect();
-        Self { list, by_key, svgs: icons, fields: raw.fields, defaults, by_id, country: None }
+        Self { list, by_key, svgs: icons, fields: raw.fields, defaults, by_id, country: None, point_tags, vertex_tags }
     }
 
     /// Whether iD offers this field in the country being edited (iD's
@@ -464,6 +516,29 @@ impl Presets {
         best.map(|(_, i)| i)
     }
 
+    /// The best presets for a node with these tags, as a point and as a
+    /// vertex: (score as a point, score as a vertex).
+    fn node_scores(&self, tags: &Tags) -> (Option<f32>, Option<f32>) {
+        let s = |g: Geom| self.match_tags(tags, g).map(|i| score(self.get(i), tags).max(0.0));
+        (s(Geom::Point), s(Geom::Vertex))
+    }
+
+    /// Whether a line may use a node with these tags (iD's allowsVertex): not
+    /// when what it matches best is only ever a point, such as a cafe or a
+    /// shop. A node that matches nothing may be used.
+    pub fn allows_vertex(&self, tags: &Tags) -> bool {
+        let (point, vertex) = self.node_scores(tags);
+        point.is_none_or(|p| vertex.is_some_and(|v| v >= p))
+    }
+
+    /// Whether these tags only make sense on a vertex of a line (a crossing,
+    /// traffic signals): such a node has no place on its own.
+    /// Decided tag by tag, as iD does when a way is deleted: one tag that
+    /// can be a point is enough to keep the node.
+    pub fn vertex_only(&self, tags: &Tags) -> bool {
+        !any_in(&self.point_tags, tags) && any_in(&self.vertex_tags, tags)
+    }
+
     /// The icon to draw for these tags. When only the plain fallback
     /// ("Point") matches, a lifecycle-prefixed tag such as
     /// abandoned:railway=station borrows the icon of what it used to be.
@@ -536,6 +611,12 @@ impl Presets {
     pub fn svg(&self, icon: &str) -> Option<&str> {
         self.svgs.get(icon).map(|s| s.as_str())
     }
+}
+
+/// OSM's presets, for the edit store, which holds none of its own.
+pub fn shared() -> &'static Presets {
+    static PRESETS: std::sync::OnceLock<Presets> = std::sync::OnceLock::new();
+    PRESETS.get_or_init(Presets::load)
 }
 
 impl Preset {
@@ -842,5 +923,64 @@ mod tests {
         let tunnel_name = &p.fields["tunnel/name"];
         assert!(!tunnel_name.shown_for(&tags(&[("highway", "residential")]), Geom::Line));
         assert!(tunnel_name.shown_for(&tags(&[("highway", "residential"), ("tunnel", "yes")]), Geom::Line));
+    }
+}
+
+#[cfg(test)]
+mod inspector_fix_tests {
+    use super::*;
+
+    #[test]
+    fn a_prefix_field_has_a_value_when_a_key_starts_with_it() {
+        let presets = Presets::load();
+        let diet = presets.fields.get("diet_multi").unwrap();
+        let tags = |k: &str| -> Tags { [(k.to_string(), "yes".to_string())].into_iter().collect() };
+        assert!(diet.has_value(&tags("diet:vegan")));
+        assert!(!diet.has_value(&tags("diet")));
+    }
+}
+
+#[cfg(test)]
+mod ops_tests {
+    use super::*;
+
+    fn tags(kv: &[(&str, &str)]) -> Tags {
+        kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn only_some_points_can_be_vertices() {
+        let p = shared();
+        for t in [&[][..], &[("barrier", "gate")], &[("amenity", "bench")], &[("highway", "crossing")], &[("made_up", "thing")]] {
+            assert!(p.allows_vertex(&tags(t)), "{t:?}");
+        }
+        for t in [&[("amenity", "cafe")][..], &[("shop", "bakery")], &[("amenity", "cafe"), ("addr:street", "High Street")], &[("shop", "made_up")]] {
+            assert!(!p.allows_vertex(&tags(t)), "{t:?}");
+        }
+        for t in [&[("highway", "crossing")][..], &[("highway", "traffic_signals")], &[("highway", "stop")], &[("highway", "give_way")], &[("highway", "turning_circle")]] {
+            assert!(p.vertex_only(&tags(t)), "{t:?}");
+        }
+        for t in [&[][..], &[("amenity", "bench")], &[("amenity", "cafe")], &[("highway", "bus_stop")], &[("made_up", "thing")]] {
+            assert!(!p.vertex_only(&tags(t)), "{t:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod road_delete_tests {
+    use super::*;
+
+    #[test]
+    fn one_tag_that_can_be_a_point_keeps_the_node() {
+        let tags = |kv: &[(&str, &str)]| -> Tags { kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() };
+        let p = shared();
+        for t in [
+            &[("highway", "crossing"), ("crossing", "marked"), ("amenity", "bench")][..],
+            &[("highway", "crossing"), ("crossing", "zebra"), ("tourism", "information")],
+            &[("highway", "crossing"), ("crossing", "traffic_signals"), ("emergency", "defibrillator")],
+        ] {
+            assert!(!p.vertex_only(&tags(t)), "{t:?}");
+        }
+        assert!(p.vertex_only(&tags(&[("highway", "crossing"), ("crossing", "marked")])));
     }
 }

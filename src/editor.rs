@@ -26,6 +26,7 @@ pub(crate) use values::set_alt_keys;
 pub use values::parse_tags;
 use values::*;
 use widgets::*;
+pub(crate) use widgets::steady;
 // What a plugin's field widgets draw with.
 pub use values::{compass, set_value};
 pub use widgets::direction_arrow;
@@ -106,6 +107,9 @@ pub struct Inspector {
     pub combo_filter: String,
     /// The tag list's rows: (key it had when shown, key, value).
     rows: Vec<(String, String, String)>,
+    /// The tags the list's rows last made: when they come back as the
+    /// feature's, the rows keep their order, so focus stays on its tag.
+    committed: Option<Tags>,
     focus_new_row: bool,
     text_view: bool,
     tag_text: String,
@@ -237,6 +241,7 @@ impl Inspector {
             // An untagged feature has the same (empty) tags as the reset
             // base, so refresh on every new selection, or the last
             // feature's tag rows would stay on screen.
+            self.committed = None;
             self.rows.clear();
             self.tag_text.clear();
             self.buf.clear();
@@ -244,14 +249,24 @@ impl Inspector {
         if &self.base != tags {
             self.base = tags.clone();
             self.buf.clear();
-            self.rows = tags.iter().map(|(k, v)| (k.clone(), k.clone(), v.clone())).collect();
-            self.tag_text = tags.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("\n");
+            if self.committed.take().as_ref() == Some(tags) {
+                // The list's own change. Box ids go by position, so sorting
+                // a renamed key would move another tag under the cursor.
+                self.rows.retain(|r| !r.1.trim().is_empty() && !r.2.trim().is_empty());
+                for r in &mut self.rows {
+                    *r = (r.1.trim().to_string(), r.1.trim().to_string(), r.2.trim().to_string());
+                }
+            } else {
+                self.rows = tags.iter().map(|(k, v)| (k.clone(), k.clone(), v.clone())).collect();
+            }
+            self.tag_text = tags_text(tags);
         }
 
         self.country = presets.country;
         let matched = presets.match_tags(tags, geom);
         let current = matched.or_else(|| presets.fallback(geom));
         let mut out = None;
+        let mut change = false;
 
         // Header: icon, preset name, Change button.
         ui.horizontal(|ui| {
@@ -283,11 +298,7 @@ impl Inspector {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let label = if self.picking { "Done" } else { "Change" };
-                if ui.add_enabled(enabled, egui::Button::new(label)).on_hover_text("Choose the feature type").clicked() {
-                    self.picking = !self.picking;
-                    self.focus_search = self.picking;
-                    self.query.clear();
-                }
+                change = ui.add_enabled(enabled, egui::Button::new(label)).on_hover_text("Choose the feature type").clicked();
             });
         });
 
@@ -310,10 +321,38 @@ impl Inspector {
             }
             ui.add_space(6.0);
             if let Some(t) = self.tag_list(ui, tags) {
-                out = Some(t);
+                // A box left by the same click has already changed `out`:
+                // only what the list itself changed goes on top.
+                let mut now = out.take().unwrap_or_else(|| tags.clone());
+                for k in tags.keys().filter(|k| !t.contains_key(*k)) {
+                    now.remove(k);
+                }
+                now.extend(t.into_iter().filter(|(k, v)| tags.get(k) != Some(v)));
+                out = Some(now);
             }
         });
-        out
+        // Only now, so a box left by this click has been applied before the
+        // picker hides it.
+        if change {
+            self.picking = !self.picking;
+            self.focus_search = self.picking;
+            self.query.clear();
+        }
+        if let Some(t) = &mut out {
+            self.cut_to_limit(tags, t);
+        }
+        out.filter(|t| t != tags)
+    }
+
+    /// Cuts the values a change made longer than the data allows. Values it
+    /// left alone stay whole.
+    fn cut_to_limit(&self, before: &Tags, after: &mut Tags) {
+        let Some(n) = self.tag_limit else { return };
+        for (k, v) in after.iter_mut() {
+            if before.get(k) != Some(v) && v.chars().count() > n {
+                *v = v.chars().take(n).collect();
+            }
+        }
     }
 
     /// The fields for a multi-selection: `ids` are the fields every
@@ -348,16 +387,18 @@ impl Inspector {
             for id in ids {
                 let Some(f) = presets.fields.get(id) else { continue };
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&f.label).small().strong().color(ui.visuals().weak_text_color()));
-                    if f.all_keys().iter().any(|k| mixed.contains(*k)) {
-                        ui.label(RichText::new("Multiple values").small().italics().color(ui.visuals().weak_text_color()))
-                            .on_hover_text("The selected features differ here; a value you set goes on all of them");
-                    }
-                });
                 let before = out.clone();
                 let alt_field = matches!(f.kind.as_str(), "url" | "tel" | "email") && f.key.is_some() && !f.keys.is_empty();
-                let changed = self.field(ui, id, f, &mut out);
+                let changed = steady(ui, id, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&f.label).small().strong().color(ui.visuals().weak_text_color()));
+                        if f.all_keys().iter().any(|k| mixed.contains(*k)) {
+                            ui.label(RichText::new("Multiple values").small().italics().color(ui.visuals().weak_text_color()))
+                                .on_hover_text("The selected features differ here; a value you set goes on all of them");
+                        }
+                    });
+                    self.field(ui, id, f, &mut out)
+                });
                 if changed && alt_field {
                     // Each feature may keep it under its own key
                     // (contact:website): applied per feature, not as a diff.
@@ -386,6 +427,7 @@ impl Inspector {
         });
         // The single-feature editor has no mixed keys.
         self.mixed.clear();
+        self.cut_to_limit(tags, &mut out);
         (out != *tags || !touched.is_empty() || !alt.is_empty()).then_some((out, touched, alt))
     }
 
@@ -418,7 +460,8 @@ impl Inspector {
         } else if list.is_empty() {
             ui.small("No matching feature types");
         }
-        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+        // With nothing typed the first row is only a recent type, not a choice.
+        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !self.query.trim().is_empty() {
             if let Some(&first) = list.first() {
                 return Some(first);
             }
@@ -468,8 +511,10 @@ impl Inspector {
             for id in &shown {
                 let f = &presets.fields[*id];
                 ui.add_space(4.0);
-                ui.label(RichText::new(&f.label).small().strong().color(ui.visuals().weak_text_color()));
-                changed |= self.field(ui, id, f, &mut out);
+                changed |= steady(ui, id, |ui| {
+                    ui.label(RichText::new(&f.label).small().strong().color(ui.visuals().weak_text_color()));
+                    self.field(ui, id, f, &mut out)
+                });
             }
             let more: Vec<&String> = p
                 .more_fields
@@ -566,6 +611,12 @@ impl Inspector {
                 }
             }
             "combo" | "typeCombo" | "networkCombo" if !key.is_empty() => self.combo(ui, &key, f, out),
+            // Adding to a list the features don't share would replace each
+            // one's own.
+            "semiCombo" if self.mixed.contains(&key) => {
+                ui.label(RichText::new("The lists differ: select fewer features to edit this").weak().italics());
+                false
+            }
             "semiCombo" if !key.is_empty() => self.semi_combo(ui, &key, f, out),
             "multiCombo" | "manyCombo" => {
                 let keys: Vec<(String, String)> = if f.kind == "manyCombo" {
@@ -622,7 +673,10 @@ impl Inspector {
                 ui.horizontal(|ui| ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let step = f.increment.unwrap_or(1.0);
                     for (label, d, tip) in [("+", step, "Increase"), ("−", -step, "Decrease")] {
-                        if ui.small_button(label).on_hover_text(tip).clicked() {
+                        // Where the features differ there's no one number
+                        // to step from.
+                        let b = ui.add_enabled(!self.mixed.contains(&key), egui::Button::new(label).small());
+                        if b.on_hover_text(tip).on_disabled_hover_text("The selected features differ here").clicked() {
                             let cur = out.get(&key).cloned().unwrap_or_default();
                             changed |= set_value(out, &key, &step_number(&cur, d, f, &key));
                         }
@@ -649,14 +703,18 @@ impl Inspector {
             "roadspeed" if !key.is_empty() => self.road_speed(ui, &key, f, out),
             // Website, Phone, Email...: also contact:website etc.
             "url" | "tel" | "email" if !key.is_empty() && !f.keys.is_empty() => {
+                let limit = self.char_limit();
                 let buf = self.buf.entry(key.clone()).or_insert_with(|| alt_key_value(out, &key, &f.keys));
                 let resp = ui.add(
                     egui::TextEdit::singleline(buf)
                         .hint_text(f.placeholder.as_deref().unwrap_or(""))
-                        .char_limit(MAX_LEN)
+                        .char_limit(limit)
                         .desired_width(f32::INFINITY),
                 );
-                resp.lost_focus() && set_alt_keys(out, &key, &f.keys, buf)
+                // Untouched, the box must not copy the first key's value
+                // over the others'.
+                let cur = alt_key_value(out, &key, &f.keys);
+                resp.lost_focus() && *buf != cur && buf.trim() != cur && set_alt_keys(out, &key, &f.keys, buf)
             }
             // iD's richer fields (one key each, so a mixed selection keeps
             // the plain box).
@@ -682,6 +740,7 @@ impl Inspector {
     /// (none, signals, GB:nsl_single...) are saved as typed.
     fn road_speed(&mut self, ui: &mut egui::Ui, key: &str, f: &Field, out: &mut Tags) -> bool {
         let cur = out.get(key).cloned().unwrap_or_default();
+        let limit = self.char_limit();
         let mph = speed_in_mph(&cur).unwrap_or_else(|| {
             self.speed_units.get(key).copied().unwrap_or_else(|| crate::region::uses_mph(self.country))
         });
@@ -697,10 +756,11 @@ impl Inspector {
             let resp = ui.add(
                 egui::TextEdit::singleline(buf)
                     .hint_text(f.placeholder.as_deref().unwrap_or(""))
-                    .char_limit(MAX_LEN)
+                    .char_limit(limit)
                     .desired_width(ui.available_width().max(40.0)),
             );
-            if resp.lost_focus() {
+            // Untouched, "30mph" is not rewritten as "30 mph".
+            if resp.lost_focus() && *buf != speed_number(&cur) {
                 changed |= set_value(out, key, &speed_value(buf, mph));
             }
             if pick != mph {
@@ -738,17 +798,16 @@ impl Inspector {
     }
 
     fn text(&mut self, ui: &mut egui::Ui, key: &str, hint: &str, out: &mut Tags) -> bool {
+        let limit = self.char_limit();
         let buf = self.buf.entry(key.to_string()).or_insert_with(|| out.get(key).cloned().unwrap_or_default());
-        let resp = ui.add(egui::TextEdit::singleline(buf).hint_text(hint).char_limit(MAX_LEN).desired_width(f32::INFINITY));
+        let resp = ui.add(egui::TextEdit::singleline(buf).hint_text(hint).char_limit(limit).desired_width(f32::INFINITY));
         resp.lost_focus() && set_value(out, key, buf)
     }
 
     /// A plain text field with popular values from taginfo under it.
     fn text_suggest(&mut self, ui: &mut egui::Ui, key: &str, hint: &str, out: &mut Tags) -> bool {
         let tag_info = (!self.taginfo_off).then_some(&self.taginfo);
-        // set_value keeps MAX_LEN, so a preset field does too; longer
-        // values are edited in the tag list.
-        let limit = MAX_LEN;
+        let limit = self.char_limit();
         let buf = self.buf.entry(key.to_string()).or_insert_with(|| out.get(key).cloned().unwrap_or_default());
         // For screenshots (--combo field:KEY=TEXT): focused, with text typed.
         let typed = self.open_combo.as_deref().and_then(|c| c.strip_prefix("field:")?.strip_prefix(key)?.strip_prefix('=')).map(str::to_string);
@@ -762,11 +821,12 @@ impl Inspector {
     }
 
     fn text_multi(&mut self, ui: &mut egui::Ui, key: &str, f: &Field, out: &mut Tags) -> bool {
+        let limit = self.char_limit();
         let buf = self.buf.entry(key.to_string()).or_insert_with(|| out.get(key).cloned().unwrap_or_default());
         let resp = ui.add(
             egui::TextEdit::multiline(buf)
                 .hint_text(f.placeholder.as_deref().unwrap_or(""))
-                .char_limit(MAX_LEN)
+                .char_limit(limit)
                 .desired_rows(2)
                 .desired_width(f32::INFINITY),
         );
@@ -786,6 +846,7 @@ impl Inspector {
             let id = ui.make_persistent_id(egui::Id::new(("combo", key))).with("popup");
             ui.memory_mut(|m| m.open_popup(id));
         }
+        let limit = self.char_limit();
         let filter = &mut self.combo_filter;
         let (taginfo, taginfo_off, hide) = (&self.taginfo, self.taginfo_off, &self.combo_hide);
         egui::ComboBox::from_id_salt(("combo", key))
@@ -794,19 +855,14 @@ impl Inspector {
             .height(320.0)
             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
             .show_ui(ui, |ui| {
-                let r = ui.add(egui::TextEdit::singleline(filter).hint_text("Type to filter, or a new value").char_limit(MAX_LEN));
+                let r = ui.add(egui::TextEdit::singleline(filter).hint_text("Type to filter, or a new value").char_limit(limit));
                 if !r.has_focus() && filter.is_empty() {
                     r.request_focus();
                 }
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !filter.trim().is_empty();
                 let typed = filter.trim().to_string();
-                // Enter takes the first listed value that starts with the text.
-                let mut first: Option<String> = None;
-                let mut note = |v: &str, l: &str, q: &str| {
-                    if first.is_none() && (v.to_lowercase().starts_with(q) || l.to_lowercase().starts_with(q)) {
-                        first = Some(v.to_string());
-                    }
-                };
+                // What Enter takes from the list (see `EnterPick`).
+                let mut first = EnterPick::default();
                 if cur.is_some() && ui.selectable_label(false, RichText::new("Remove value").italics()).clicked() {
                     pick = Some(None);
                 }
@@ -815,7 +871,7 @@ impl Inspector {
                     if !q.is_empty() && !v.to_lowercase().contains(&q) && !l.to_lowercase().contains(&q) {
                         continue;
                     }
-                    note(v, l, &q);
+                    first.note(v, l, &q);
                     if ui.selectable_label(cur.as_ref() == Some(v), l).on_hover_text(v).clicked() {
                         pick = Some(Some(v.clone()));
                     }
@@ -838,7 +894,7 @@ impl Inspector {
                             ui.separator();
                             ui.label(RichText::new("Popular values (taginfo)").weak().small());
                             for s in extra {
-                                note(&s.value, &crate::taginfo::display(&s.value), &q);
+                                first.note(&s.value, &crate::taginfo::display(&s.value), &q);
                                 let tip = format!("{}={} · used {} times", tag_key, s.value, s.count);
                                 let tip = match &s.description {
                                     Some(d) if !d.is_empty() => format!("{tip}\n{d}"),
@@ -856,7 +912,10 @@ impl Inspector {
                 if enter && pick.is_none() {
                     // A value not in the lists is written the way iD writes
                     // it (snake_case, lower case), if the field allows one.
-                    pick = first.take().or_else(|| (f.custom_values != Some(false)).then(|| typed_value(&typed, f))).map(Some);
+                    // One a list field holds is left off the list, but is
+                    // still what was typed.
+                    let held = hide.iter().find(|h| h.to_lowercase() == q).cloned();
+                    pick = held.or_else(|| first.take()).or_else(|| (f.custom_values != Some(false)).then(|| typed_value(&typed, f))).map(Some);
                 }
             });
         let Some(p) = pick else { return false };
@@ -1094,10 +1153,421 @@ impl Inspector {
             if commit {
                 let t = rows_to_tags(&mut self.rows);
                 if &t != tags {
+                    self.committed = Some(t.clone());
                     out = Some(t);
                 }
             }
         });
         out
+    }
+}
+
+#[cfg(test)]
+mod inspector_fix_tests {
+    //! The real inspector in a headless egui context, driven with events.
+    use super::*;
+    use eframe::egui::{Event, Key, Pos2};
+    use std::collections::HashSet;
+
+    pub(super) fn tags(kv: &[(&str, &str)]) -> Tags {
+        kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    /// (field ids, mixed keys) of a multi-selection.
+    pub(super) type Multi = (Vec<String>, HashSet<String>);
+    pub(super) type Alt = Vec<(String, Vec<String>, String)>;
+
+    pub(super) struct H {
+        pub(super) ctx: egui::Context,
+        pub(super) insp: Inspector,
+        pub(super) tags: Tags,
+        presets: Presets,
+        icons: IconCache,
+        r: ERef,
+        geom: Geom,
+        time: f64,
+        pub(super) multi: Option<Multi>,
+        pub(super) edits: Vec<(Tags, Vec<String>, Alt)>,
+        pub(super) texts: Vec<(String, egui::Rect)>,
+    }
+
+    fn collect(s: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+        match s {
+            egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()))),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+            _ => {}
+        }
+    }
+
+    impl H {
+        pub(super) fn new(r: ERef, geom: Geom, t: Tags) -> Self {
+            Self::with(r, geom, t, None)
+        }
+
+        pub(super) fn multi(t: Tags, id: &str, mixed: &[&str]) -> Self {
+            let m = (vec![id.to_string()], mixed.iter().map(|s| s.to_string()).collect());
+            Self::with(ERef::node(1), Geom::Point, t, Some(m))
+        }
+
+        fn with(r: ERef, geom: Geom, t: Tags, multi: Option<Multi>) -> Self {
+            let insp = Inspector { taginfo_off: true, tag_limit: Some(MAX_LEN), ..Default::default() };
+            let mut h = H { ctx: Default::default(), insp, tags: t, presets: Presets::load(), icons: Default::default(), r, geom, time: 0.0, multi, edits: vec![], texts: vec![] };
+            for _ in 0..3 {
+                h.frame(vec![]);
+            }
+            h
+        }
+
+        pub(super) fn frame(&mut self, events: Vec<Event>) {
+            self.time += 0.3;
+            let screen = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(420.0, 3000.0));
+            let raw = egui::RawInput { screen_rect: Some(screen), time: Some(self.time), events, focused: true, ..Default::default() };
+            let ctx = self.ctx.clone();
+            let mut got = None;
+            let out = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| match &self.multi {
+                    Some((ids, mixed)) => self.edits.extend(self.insp.multi_fields(ui, ids, &self.tags, mixed, &self.presets, true)),
+                    None => got = self.insp.ui(ui, self.r, &self.tags, self.geom, &self.presets, &mut self.icons, true),
+                });
+            });
+            if let Some(t) = got {
+                self.tags = t;
+            }
+            self.texts.clear();
+            for s in &out.shapes {
+                collect(&s.shape, &mut self.texts);
+            }
+        }
+
+        pub(super) fn shows(&self, text: &str) -> bool {
+            self.texts.iter().any(|t| t.0 == text)
+        }
+
+        pub(super) fn at(&self, text: &str, nth: usize) -> Pos2 {
+            self.texts
+                .iter()
+                .filter(|t| t.0 == text)
+                .nth(nth)
+                .unwrap_or_else(|| panic!("no {text:?} in {:?}", self.texts.iter().map(|t| &t.0).collect::<Vec<_>>()))
+                .1
+                .center()
+        }
+
+        fn button(p: Pos2, pressed: bool) -> Event {
+            Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }
+        }
+
+        pub(super) fn click(&mut self, p: Pos2) {
+            self.frame(vec![Event::PointerMoved(p)]);
+            self.frame(vec![Self::button(p, true)]);
+            self.frame(vec![Self::button(p, false)]);
+            self.frame(vec![]);
+        }
+
+        /// Press and release in one frame (a trackpad tap, or a slow frame).
+        fn tap(&mut self, p: Pos2) {
+            self.frame(vec![Event::PointerMoved(p)]);
+            self.frame(vec![Self::button(p, true), Self::button(p, false)]);
+            self.frame(vec![]);
+            self.frame(vec![]);
+        }
+
+        pub(super) fn key(&mut self, key: Key) {
+            self.frame(vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+            self.frame(vec![]);
+        }
+
+        pub(super) fn typ(&mut self, s: &str) {
+            self.frame(vec![Event::Text(s.into())]);
+        }
+    }
+
+    /// Opens the field's combo (showing `label`), types and presses Enter.
+    fn enter_in_combo(field: &str, start: Tags, typed: &str) -> Tags {
+        let mut h = H::multi(start, field, &[]);
+        // The combo's button is the last text drawn.
+        let p = h.texts.last().expect("a combo").1.center();
+        h.click(p);
+        h.frame(vec![]);
+        h.typ(typed);
+        h.frame(vec![]);
+        h.key(Key::Enter);
+        h.edits.last().expect("the combo saved something").0.clone()
+    }
+
+    // inspector-3
+    #[test]
+    fn enter_saves_a_value_typed_in_full() {
+        for (typed, want) in [("car", "car"), ("car_r", "car_repair")] {
+            assert_eq!(enter_in_combo("shop", tags(&[("shop", "yes")]), typed)["shop"], want);
+        }
+    }
+
+    // inspector-4
+    #[test]
+    fn tab_after_renaming_a_key_stays_on_that_tag() {
+        let mut h = H::new(ERef::node(1), Geom::Point, tags(&[("amenity", "cafe"), ("name", "Old"), ("zz", "mine")]));
+        let p = h.at("zz", 0);
+        h.click(p);
+        h.key(Key::End);
+        h.key(Key::Backspace);
+        h.key(Key::Backspace);
+        h.typ("alt");
+        h.key(Key::Tab);
+        h.key(Key::End);
+        h.typ("-MORE");
+        h.key(Key::Enter);
+        assert_eq!(h.tags, tags(&[("alt", "mine-MORE"), ("amenity", "cafe"), ("name", "Old")]));
+    }
+
+    // inspector-5
+    #[test]
+    fn leaving_a_website_box_untouched_keeps_both_keys() {
+        let start = tags(&[("amenity", "cafe"), ("website", "https://a.example"), ("contact:website", "https://b.example")]);
+        let mut h = H::new(ERef::node(1), Geom::Point, start.clone());
+        let p = h.at("Website", 0) + egui::vec2(20.0, 18.0);
+        h.click(p);
+        h.key(Key::Tab);
+        assert_eq!(h.tags, start);
+        h.click(p);
+        h.key(Key::End);
+        h.typ("/new");
+        h.key(Key::Tab);
+        assert_eq!(h.tags["website"], "https://a.example/new");
+        assert_eq!(h.tags["contact:website"], "https://a.example/new");
+    }
+
+    // inspector-6
+    #[test]
+    fn step_buttons_leave_differing_numbers_alone() {
+        let mut h = H::multi(tags(&[("highway", "primary")]), "lanes", &["lanes"]);
+        for b in ["+", "−"] {
+            let p = h.at(b, 0);
+            h.click(p);
+        }
+        assert!(h.edits.is_empty(), "{:?}", h.edits);
+    }
+
+    // inspector-7
+    #[test]
+    fn lists_that_differ_are_not_offered_for_adding() {
+        let h = H::multi(tags(&[("amenity", "cafe")]), "cuisine", &["cuisine"]);
+        assert!(h.shows("The lists differ: select fewer features to edit this"));
+        assert!(!h.shows("Add a value…"));
+    }
+
+    /// Types "NEW" after a name, then taps (one frame) the nth `button`.
+    fn type_then_tap(button: &str, nth: usize) -> H {
+        let mut h = H::new(ERef::node(1), Geom::Point, tags(&[("amenity", "cafe"), ("name", "Old"), ("note", "zzz")]));
+        let p = h.at("Old", 0);
+        h.click(p);
+        h.key(Key::End);
+        h.typ("NEW");
+        let p = h.at(button, nth);
+        h.tap(p);
+        h
+    }
+
+    // inspector-8
+    #[test]
+    fn a_one_frame_tap_on_remove_keeps_the_typed_name() {
+        let h = type_then_tap("×", 2);
+        assert_eq!(h.tags, tags(&[("amenity", "cafe"), ("name", "OldNEW")]));
+    }
+
+    // inspector-8
+    #[test]
+    fn a_one_frame_tap_on_change_keeps_the_typed_name() {
+        let h = type_then_tap("Change", 0);
+        assert!(h.shows("Done"));
+        assert_eq!(h.tags["name"], "OldNEW");
+    }
+
+    // inspector-10
+    #[test]
+    fn enter_in_an_empty_type_search_changes_nothing() {
+        let start = tags(&[("highway", "residential"), ("name", "High St")]);
+        let mut h = H::new(ERef::way(1), Geom::Line, start.clone());
+        h.insp.recent = vec!["waterway/ditch".into()];
+        let p = h.at("Change", 0);
+        h.click(p);
+        h.frame(vec![]);
+        h.key(Key::Enter);
+        assert_eq!(h.tags, start);
+    }
+
+    // logic-3
+    #[test]
+    fn leaving_a_box_keeps_a_long_value() {
+        let url = format!("https://www.example.com/stores/{}/", "abcd".repeat(71));
+        let start: Tags = tags(&[("long_url", &url)]);
+        let mut out = start.clone();
+        let mut insp = Inspector { tag_limit: None, taginfo_off: true, ..Default::default() };
+        let ctx = egui::Context::default();
+        let mut changed = false;
+        // Nothing, Tab (focus the box), nothing, Tab (leave it).
+        for key in [None, Some(Key::Tab), None, Some(Key::Tab), None, None] {
+            let events = key.map(|key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() });
+            let _ = ctx.run(egui::RawInput { events: events.into_iter().collect(), ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    changed |= insp.text_suggest(ui, "long_url", "", &mut out);
+                    let _ = ui.button("next");
+                });
+            });
+        }
+        assert!(!changed, "visiting a field must not edit it");
+        assert_eq!(out, start);
+    }
+
+    // inspector-3: a value the list field already holds is not listed, but
+    // typing it in full must not add a longer one.
+    #[test]
+    fn enter_on_a_held_list_value_adds_nothing() {
+        let mut h = H::multi(tags(&[("shop", "car")]), "shop", &[]);
+        h.insp.combo_hide = vec!["car".into()];
+        let p = h.texts.last().expect("a combo").1.center();
+        h.click(p);
+        h.frame(vec![]);
+        h.typ("car");
+        h.frame(vec![]);
+        h.key(Key::Enter);
+        assert!(h.edits.is_empty(), "{:?}", h.edits);
+    }
+
+    // logic-3: the data's limit still applies to what a change makes.
+    #[test]
+    fn only_changed_values_are_cut_to_the_limit() {
+        let long = "a".repeat(300);
+        let before = tags(&[("note", &long)]);
+        let mut after = tags(&[("note", &long), ("name", &long)]);
+        Inspector { tag_limit: Some(MAX_LEN), ..Default::default() }.cut_to_limit(&before, &mut after);
+        assert_eq!((after["note"].len(), after["name"].len()), (300, MAX_LEN));
+    }
+
+    // logic-4
+    #[test]
+    fn the_text_view_reads_back_what_it_shows() {
+        let t = tags(&[
+            ("amenity", "bench"),
+            ("inscription", "In memory of A. Smith\nhttps://example.org/?id=5"),
+            ("note", "Ring the bell twice\r\nthen wait"),
+            ("name", "The \"Best\" Cafe"),
+            ("alt_name", "\"Quoted\""),
+            ("path", "C:\\new"),
+            ("a=\"b", "c=d"),
+            ("json", r#"{"name":"a \"b\""}"#),
+        ]);
+        let shown = values::tags_text(&t);
+        assert_eq!(shown.lines().count(), t.len());
+        assert_eq!(parse_tags(&shown, Some(MAX_LEN)), Ok(t));
+        // A JSON value is still shown as it is, and typed quotes that are
+        // not a JSON string are kept.
+        assert!(shown.contains(r#"json={"name":"a \"b\""}"#), "{shown}");
+        let typed = tags(&[("name", "The \"Best\" Cafe"), ("ref", "\"A\" road")]);
+        assert_eq!(parse_tags("name=The \"Best\" Cafe\nref=\"A\" road", None), Ok(typed));
+    }
+}
+
+#[cfg(test)]
+mod focus_fix_tests {
+    //! Keyboard focus must stay in a text box: with none, the map takes the
+    //! next keys as shortcuts.
+    use super::inspector_fix_tests::{tags, H};
+    use super::*;
+    use eframe::egui::Key;
+
+    /// A school with its operator box clicked, and `values` suggested there.
+    fn school(values: &[&str]) -> H {
+        let mut h = H::new(ERef::node(1), Geom::Point, tags(&[("amenity", "school")]));
+        if !values.is_empty() {
+            h.insp.taginfo_off = false;
+            h.insp.taginfo.seed("operator", values);
+        }
+        let p = h.at("Operator", 0) + egui::vec2(20.0, 18.0);
+        h.click(p);
+        h
+    }
+
+    fn focused(h: &H) -> bool {
+        h.ctx.memory(|m| m.focused()).is_some()
+    }
+
+    #[test]
+    fn tab_passes_the_suggestions_to_the_next_box() {
+        let mut h = school(&["Alpha Trust", "Beta Trust"]);
+        assert!(h.shows("Alpha Trust"));
+        h.key(Key::Tab);
+        assert!(focused(&h));
+        h.typ("x");
+        h.key(Key::Enter);
+        assert_eq!(h.tags, tags(&[("amenity", "school"), ("addr:housenumber", "x")]));
+    }
+
+    #[test]
+    fn a_suggestion_is_still_picked_by_click_or_arrows() {
+        let mut h = school(&["Alpha Trust", "Beta Trust"]);
+        let p = h.at("Beta Trust", 0);
+        h.click(p);
+        assert_eq!(h.tags["operator"], "Beta Trust");
+
+        let mut h = school(&["Alpha Trust", "Beta Trust"]);
+        h.key(Key::ArrowDown);
+        h.key(Key::ArrowDown);
+        h.key(Key::Enter);
+        assert_eq!(h.tags["operator"], "Beta Trust");
+    }
+
+    #[test]
+    fn a_field_that_appears_leaves_focus_in_the_next_box() {
+        let mut h = school(&[]);
+        h.typ("zzz");
+        h.key(Key::Tab);
+        assert!(h.shows("Operator Type"), "{:?}", h.tags);
+        assert!(focused(&h));
+        h.typ("12");
+        h.key(Key::Enter);
+        assert_eq!(h.tags.get("addr:housenumber").map(String::as_str), Some("12"), "{:?}", h.tags);
+    }
+
+    #[test]
+    fn a_field_that_appears_on_several_features_keeps_focus_too() {
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut h = H::multi(tags(&[("amenity", "school")]), "operator", &[]);
+        h.multi = Some((ids(&["operator", "address"]), Default::default()));
+        h.frame(vec![]);
+        let p = h.texts.iter().find(|t| t.0 == "Housenumber").expect("the address rows").1.center() + egui::vec2(150.0, 0.0);
+        h.click(p);
+        assert!(focused(&h));
+        h.multi = Some((ids(&["operator", "operator/type", "address"]), Default::default()));
+        h.frame(vec![]);
+        h.frame(vec![]);
+        assert!(focused(&h));
+        h.typ("12");
+        h.key(Key::Enter);
+        assert_eq!(h.edits.last().expect("an edit").0["addr:housenumber"], "12");
+    }
+
+    // The upgrade banner sits above the inspector in the same panel.
+    #[test]
+    fn something_that_appears_in_steady_leaves_focus_below() {
+        let ctx = egui::Context::default();
+        let mut text = String::new();
+        let mut box_id = None;
+        for banner in [false, false, true, true] {
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if banner {
+                        steady(ui, "banner", |ui| egui::Frame::new().show(ui, |ui| ui.button("Upgrade")));
+                    }
+                    let r = ui.add(egui::TextEdit::singleline(&mut text));
+                    if box_id.is_none() {
+                        r.request_focus();
+                        box_id = Some(r.id);
+                    }
+                    assert_eq!(Some(r.id), box_id);
+                });
+            });
+        }
+        assert_eq!(ctx.memory(|m| m.focused()), box_id);
     }
 }

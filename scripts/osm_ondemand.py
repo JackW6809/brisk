@@ -8,16 +8,18 @@ edited locally without copying the planet.
     python3 scripts/osm_ondemand.py purge [--max-age-hours 24]
     python3 scripts/osm_ondemand.py status
 
-Every request is passed to the server unchanged. Before a map call
-(`GET /api/0.6/map?bbox=` or `map.json`, the call Brisk and iD load data
-with), the proxy imports each z15 tile the box touches that is not loaded
-yet, then forwards the call. Tiles come from Geofabrik extracts, never from
-the live OSM API: for each tile it takes the smallest Geofabrik region that
-holds it (index-v1.json), downloads that region's .osm.pbf at most once a
-day, cuts the tile with `osmium extract --strategy complete_ways` and writes
-it straight into the database with SQL. Entities already there (from a
-neighbouring tile, the initial import or a local edit) are skipped, so a way
-crossing a tile edge is stored once and comes back whole.
+Every request is passed to the server unchanged. Before a map call (`GET
+/api/0.6/map?bbox=` or `map.json`, the call Brisk and iD load data with), the
+proxy imports each z15 tile the box touches that is not loaded yet, then
+forwards the call. If a tile can't be imported, the call is answered 503 with
+the reason instead, as an empty map would look like land with nothing on it.
+Tiles come from Geofabrik extracts, never from the live OSM API: for each
+tile it takes the smallest Geofabrik region that holds it (index-v1.json),
+downloads that region's .osm.pbf at most once a day, cuts the tile with
+`osmium extract --strategy complete_ways` and writes it straight into the
+database with SQL. Entities already there (from a neighbouring tile, the
+initial import or a local edit) are skipped, so a way crossing a tile edge is
+stored once and comes back whole.
 
 Imported entities belong to user mapedit_tester (1) and changeset 1, like
 the initial import. Which tile brought in which entity is kept in the
@@ -441,12 +443,12 @@ INSERT INTO nodes (node_id, latitude, longitude, changeset_id, visible, timestam
 INSERT INTO current_node_tags (node_id, k, v) SELECT t.id, t.k, t.v FROM s_nt t JOIN new_n USING (id);
 INSERT INTO node_tags (node_id, version, k, v) SELECT t.id, n.ver, t.k, t.v FROM s_nt t JOIN new_n n USING (id);
 
--- A way goes in only if all its nodes are there.
+-- A way goes in only if all its nodes are there (not deleted here).
 CREATE TEMP TABLE new_w ON COMMIT DROP AS SELECT s.* FROM s_w s
   WHERE NOT EXISTS (SELECT 1 FROM current_ways c WHERE c.id = s.id)
     AND NOT EXISTS (SELECT 1 FROM ways h WHERE h.way_id = s.id)
     AND NOT EXISTS (SELECT 1 FROM s_wn wn WHERE wn.id = s.id
-                    AND NOT EXISTS (SELECT 1 FROM current_nodes c WHERE c.id = wn.node));
+                    AND NOT EXISTS (SELECT 1 FROM current_nodes c WHERE c.id = wn.node AND c.visible));
 INSERT INTO current_ways (id, changeset_id, timestamp, visible, version) SELECT id, 1, ts, true, ver FROM new_w;
 INSERT INTO ways (way_id, changeset_id, timestamp, version, visible) SELECT id, 1, ts, ver, true FROM new_w;
 INSERT INTO current_way_nodes (way_id, node_id, sequence_id) SELECT wn.id, wn.node, wn.seq FROM s_wn wn JOIN new_w USING (id);
@@ -657,7 +659,7 @@ class State:
         self.import_lock = threading.Lock()  # one import or purge at a time
         self.loaded = set()
         self.requested = {}  # tile -> unix time not yet written
-        self.failed = {}  # tile -> unix time of the last failure
+        self.failed = {}  # tile -> (unix time, reason) of the last failure
         self.reload()
 
     def reload(self):
@@ -666,29 +668,37 @@ class State:
             self.loaded = {(int(x), int(y)) for x, y in rows}
 
     def ensure(self, tiles):
+        """Loads the tiles not loaded yet. Returns those still not loaded
+        after a failed import, as {tile: (time of the failure, reason)}."""
         now = time.time()
         with self.lock:
             for t in tiles:
                 self.requested[t] = now
-            missing = [t for t in tiles if t not in self.loaded and now - self.failed.get(t, 0) > FAILED_RETRY]
-        if not missing:
-            return
-        with self.import_lock:
+            missing = [t for t in tiles if t not in self.loaded and now - self.failed.get(t, (0,))[0] > FAILED_RETRY]
+        if missing:
+            with self.import_lock:
+                with self.lock:
+                    missing = [t for t in missing if t not in self.loaded]
+                if missing:
+                    self.load(missing)
+        with self.lock:
+            return {t: self.failed[t] for t in tiles if t not in self.loaded and t in self.failed}
+
+    def load(self, missing):
+        """Imports tiles; the caller holds import_lock."""
+        t0 = time.time()
+        try:
+            import_tiles(missing)
             with self.lock:
-                missing = [t for t in missing if t not in self.loaded]
-            if not missing:
-                return
-            t0 = time.time()
-            try:
-                import_tiles(missing)
-                with self.lock:
-                    self.loaded.update(missing)
-                log(f"loaded {len(missing)} new tile(s) in {time.time() - t0:.2f}s")
-            except Exception as e:
-                log(f"import failed for {missing}: {e}")
-                with self.lock:
-                    for t in missing:
-                        self.failed[t] = time.time()
+                self.loaded.update(missing)
+                for t in missing:
+                    self.failed.pop(t, None)
+            log(f"loaded {len(missing)} new tile(s) in {time.time() - t0:.2f}s")
+        except Exception as e:
+            log(f"import failed for {missing}: {e}")
+            with self.lock:
+                for t in missing:
+                    self.failed[t] = (time.time(), str(e))
 
     def flush(self):
         with self.lock:
@@ -700,8 +710,10 @@ class State:
                  f"FROM (VALUES {vals}) v(x, y, ts) WHERE t.x = v.x AND t.y = v.y;")
 
     def purge(self, hours):
-        self.flush()
         with self.import_lock:
+            # In the lock: a tile opened while this waited for an import
+            # must count as used.
+            self.flush()
             purge(hours)
             self.reload()
 
@@ -749,12 +761,29 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         return self.rfile.read(n) if n else None
 
+    def refuse(self, status, msg, headers={}):
+        """Answers with a plain-text error of the proxy's own."""
+        msg = (msg + "\n").encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        for k, v in headers.items():
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(msg)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(msg)
+
     def forward(self):
         t0 = time.time()
         tiles = map_tiles(self.path) if self.command in ("GET", "HEAD") else None
-        if tiles:
-            self.state.ensure(tiles)
+        failed = self.state.ensure(tiles) if tiles else None
         body = self.read_body()
+        if failed:
+            at, reason = min(failed.values())
+            self.refuse(503, f"the area could not be imported: {reason}",
+                        {"Retry-After": str(max(1, math.ceil(at + FAILED_RETRY - time.time())))})
+            log(f"{self.command} {self.path} -> 503 ({len(failed)} of {len(tiles)} tile(s) not loaded)")
+            return
         conn = http.client.HTTPConnection(*UPSTREAM, timeout=600)
         try:
             conn.putrequest(self.command, self.path, skip_host=True, skip_accept_encoding=True)
@@ -767,12 +796,7 @@ class Handler(BaseHTTPRequestHandler):
             resp = conn.getresponse()
             data = resp.read()
         except OSError as e:
-            msg = f"upstream {UPSTREAM[0]}:{UPSTREAM[1]} unreachable: {e}\n".encode()
-            self.send_response(502)
-            self.send_header("Content-Type", "text/plain")
-            self.send_header("Content-Length", str(len(msg)))
-            self.end_headers()
-            self.wfile.write(msg)
+            self.refuse(502, f"upstream {UPSTREAM[0]}:{UPSTREAM[1]} unreachable: {e}")
             return
         finally:
             conn.close()
@@ -859,7 +883,8 @@ def main():
         tiles = tiles_for_bbox(*(float(v) for v in args.bbox.split(",")), limit=MAX_TILES_PER_REQUEST)
         if tiles is None:
             sys.exit(f"that box covers over {MAX_TILES_PER_REQUEST} z15 tiles; load it in parts")
-        State().ensure(tiles)
+        if State().ensure(tiles):
+            sys.exit(1)  # the reason is in the log above
     else:
         status(args)
 

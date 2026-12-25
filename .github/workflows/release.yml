@@ -44,8 +44,16 @@ jobs:
           if [ -z "$tag" ]; then
             tag="v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           fi
+          # The build calls itself by Cargo.toml's version, so under any other
+          # number it would keep offering itself as an update.
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          number=${tag#v}
+          if [ "${number%%[-+]*}" != "${version%%[-+]*}" ]; then
+            echo "::error::Tag $tag doesn't match version $version in Cargo.toml. Bump the version or give a matching tag."
+            exit 1
+          fi
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "::error::A release called $tag already exists. Bump the version in Cargo.toml or give another tag."
+            echo "::error::A release called $tag already exists. Bump the version in Cargo.toml."
             exit 1
           fi
           # A tag that already exists (with no release yet) must be the

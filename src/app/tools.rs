@@ -210,12 +210,17 @@ impl App {
         if r.kind == Kind::Relation {
             return Some("Relations can't be moved");
         }
+        // The same points the pointer can't drag, by Move, Rotate and the rest.
+        if let Some(why) = self.dataset().and_then(|d| crate::dataset::drag_blocked_why(d.as_ref(), &self.store, r)) {
+            return Some(why);
+        }
         if r.kind == Kind::Way && self.store.cur.ways.get(&r.id).is_some_and(|w| w.nodes.iter().any(|n| !self.store.cur.nodes.contains_key(n))) {
             return Some("This road runs outside the loaded map: move the map so all of it loads, then move it");
         }
         if r.kind == Kind::Way {
             let w = self.store.cur.ways.get(&r.id)?;
-            return self.dataset()?.move_blocked(&self.store, w);
+            let d = self.dataset()?;
+            return crate::dataset::fixed_points_why(d.as_ref(), &self.store, w).or_else(|| d.move_blocked(&self.store, w));
         }
         None
     }
@@ -312,6 +317,10 @@ impl App {
             self.status = format!("{why}: it can't be copied");
             return;
         }
+        if let Some(why) = self.dataset().and_then(|d| crate::dataset::shape_locked_why(d.as_ref(), &self.store, ERef::way(wid))) {
+            self.status = format!("{why}: it can't be copied");
+            return;
+        }
         let Some(w) = self.store.cur.ways.get(&wid) else { return };
         if w.nodes.iter().any(|n| !self.store.cur.nodes.contains_key(n)) {
             self.status = "This road runs outside the loaded map: move the map so all of it loads, then copy it".into();
@@ -340,6 +349,10 @@ impl App {
         };
         // Whatever was copied, never paste a read-only feature.
         if let Some(d) = self.dataset() {
+            if copied.iter().any(|(_, tags)| d.fixed_shape(tags)) {
+                self.status = "The shape of this feature is fixed: it can't be pasted".into();
+                return;
+            }
             if copied.iter().any(|(_, tags)| d.read_only(tags)) {
                 self.status = "This feature is read-only: it can't be pasted".into();
                 return;

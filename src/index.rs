@@ -84,12 +84,11 @@ impl SpatialIndex {
         let mut best: Option<(f64, Id)> = None;
         for c in Self::cells_around(p, tol) {
             for &id in self.nodes.get(&c).into_iter().flatten() {
-                if !filter(id) {
-                    continue;
-                }
                 let q = self.pos[&id];
                 let d = ((q[0] - p[0]).powi(2) + (q[1] - p[1]).powi(2)).sqrt();
-                if d <= tol && best.is_none_or(|(bd, _)| d < bd) {
+                // The filter is asked last, of the few that could win: it
+                // may be slow (matching presets), and this runs every frame.
+                if d <= tol && best.is_none_or(|(bd, _)| d < bd) && filter(id) {
                     best = Some((d, id));
                 }
             }

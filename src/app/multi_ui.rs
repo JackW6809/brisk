@@ -162,10 +162,6 @@ impl App {
                 close = ui.button("×").on_hover_text("Close (Esc)").clicked();
             });
         });
-        if close {
-            self.multi.clear();
-            return;
-        }
         ui.separator();
         ui.small("Shift-click a feature on the map to add it or take it out, or Shift-drag a lasso round more. Changes here apply to all of them.");
         ui.add_space(4.0);
@@ -190,13 +186,10 @@ impl App {
                 }
             }
         });
-        if let Some(r) = only {
-            self.set_selection(vec![r]);
-            return;
-        }
-
         let editable = self.can_edit() && !refs.iter().any(|r| self.read_only_why(*r).is_some());
         self.multi_fields_ui(ui, &refs, &tags, editable);
+        // The data's limit on what can be typed (none: no limit).
+        let limit = self.dataset().map_or(Some(crate::editor::MAX_LEN), |d| d.tag_len_limit()).unwrap_or(usize::MAX);
         // Esc leaves a box without applying what was typed.
         let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
         let shared = shared_tags(&tags.iter().collect::<Vec<_>>());
@@ -204,7 +197,13 @@ impl App {
         // Every change this frame (leaving a box and clicking × on another
         // row come together): (key, Some(value) to set / None to remove).
         let mut changes: Vec<(String, Option<String>)> = Vec::new();
-        egui::CollapsingHeader::new(RichText::new(format!("Tags ({})", shared.len()))).default_open(true).show(ui, |ui| {
+        // A × pressed from the keyboard goes with its row, egui would drop
+        // its focus, and the next Backspace would delete the features.
+        let mut removed_by_key = false;
+        // The title counts the tags, so the id mustn't come from it: egui
+        // would drop the focus (and Delete or Backspace would then delete
+        // the features).
+        egui::CollapsingHeader::new(RichText::new(format!("Tags ({})", shared.len()))).id_salt("multi_tags_header").default_open(true).show(ui, |ui| {
             egui::Grid::new("multi_tags").num_columns(3).striped(true).show(ui, |ui| {
                 for (k, s) in &shared {
                     ui.label(k);
@@ -217,7 +216,7 @@ impl App {
                             Shared::Mixed => String::new(),
                         };
                         let buf = self.multi_edit.values.entry(k.clone()).or_insert_with(|| start.clone());
-                        let mut edit = egui::TextEdit::singleline(buf).char_limit(crate::editor::MAX_LEN);
+                        let mut edit = egui::TextEdit::singleline(buf).char_limit(limit);
                         if *s == Shared::Mixed {
                             edit = edit.hint_text(mixed_hint(&tags, k));
                         }
@@ -234,16 +233,21 @@ impl App {
                             changes.push((k.clone(), Some(buf.trim().to_string())));
                         }
                     }
-                    if ui.add_enabled(editable, egui::Button::new("×").small()).on_hover_text("Remove this tag from all of them").clicked() {
+                    let del = ui.add_enabled(editable, egui::Button::new("×").small()).on_hover_text("Remove this tag from all of them");
+                    if del.clicked() {
                         changes.push((k.clone(), None));
+                        removed_by_key |= del.has_focus();
                     }
                     ui.end_row();
                 }
             });
             ui.horizontal(|ui| {
                 let e = &mut self.multi_edit;
-                ui.add_enabled(editable, egui::TextEdit::singleline(&mut e.new_key).char_limit(crate::editor::MAX_LEN).hint_text("key").desired_width(110.0));
-                ui.add_enabled(editable, egui::TextEdit::singleline(&mut e.new_value).char_limit(crate::editor::MAX_LEN).hint_text("value").desired_width(110.0));
+                let key_box = ui.add_enabled(editable, egui::TextEdit::singleline(&mut e.new_key).char_limit(limit).hint_text("key").desired_width(110.0));
+                ui.add_enabled(editable, egui::TextEdit::singleline(&mut e.new_value).char_limit(limit).hint_text("value").desired_width(110.0));
+                if removed_by_key {
+                    key_box.request_focus();
+                }
                 let key = e.new_key.trim();
                 // The same guard as the rows above: a structured value on any
                 // of them isn't overwritten in bulk.
@@ -255,6 +259,12 @@ impl App {
                     changes.push((e.new_key.trim().to_string(), Some(e.new_value.trim().to_string())));
                     e.new_key.clear();
                     e.new_value.clear();
+                    // Pressed from the keyboard: the emptied boxes disable
+                    // the button, egui would drop its focus, and the next
+                    // Backspace would delete the features. On to the next tag.
+                    if add.has_focus() {
+                        key_box.request_focus();
+                    }
                 }
             });
         });
@@ -294,6 +304,14 @@ impl App {
         if ui.add_enabled(editable && !self.area_locked(), egui::Button::new(format!("Delete all {}", refs.len()))).clicked() {
             self.delete_multi();
         }
+
+        // Only now: a box left by the click on × or a feature's link has
+        // to be applied first.
+        if close {
+            self.multi.clear();
+        } else if let Some(r) = only {
+            self.set_selection(vec![r]);
+        }
     }
 
     /// The feature editor's fields (name, speed limit...) that every
@@ -320,8 +338,12 @@ impl App {
         self.multi_edit.inspector.hide_tags = hide_tags;
         self.multi_edit.inspector.tag_limit = tag_limit;
         let mut edited = None;
-        egui::CollapsingHeader::new(RichText::new("Fields").strong()).default_open(true).show(ui, |ui| {
-            edited = self.multi_edit.inspector.multi_fields(ui, &ids, &common, &mixed, &self.presets, editable);
+        // The section comes and goes with what the features share: `steady`
+        // keeps that from moving the ids of the tag list's boxes below.
+        crate::editor::steady(ui, "multi_fields", |ui| {
+            egui::CollapsingHeader::new(RichText::new("Fields").strong()).default_open(true).show(ui, |ui| {
+                edited = self.multi_edit.inspector.multi_fields(ui, &ids, &common, &mixed, &self.presets, editable);
+            });
         });
         // A one-way field's Reverse button: not for a whole selection.
         self.multi_edit.inspector.reverse_requested = false;
@@ -362,7 +384,9 @@ impl App {
     /// Deletes every selected feature (each through the same checks as
     /// Delete on one), as one undo step.
     pub(super) fn delete_multi(&mut self) {
-        if let Some(why) = self.multi.iter().find_map(|r| self.delete_read_only_why(*r)) {
+        // A dragged node goes back first: it may be among what goes.
+        self.cancel_drag();
+        if let Some(why) = self.multi.iter().find_map(|r| self.delete_blocked_why(*r)) {
             self.status = why.into();
             return;
         }
@@ -472,5 +496,120 @@ mod tests {
         assert!([a, b].iter().all(|id| s.cur.nodes[id].tags.get("wheelchair").is_some_and(|v| v == "yes")));
         s.undo();
         assert!([a, b].iter().all(|id| !s.cur.nodes[id].tags.contains_key("wheelchair")));
+    }
+}
+
+#[cfg(test)]
+mod focus_tests {
+    use super::super::held_input::panel_harness::Window;
+    use super::*;
+
+    /// Two nodes with these tags, both selected, in the real window.
+    fn two(a: &[(&str, &str)], b: &[(&str, &str)]) -> (Window, [Id; 2]) {
+        let mut app = test_app();
+        let tags = |t: &[(&str, &str)]| -> Tags { t.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() };
+        let ids = [app.store.add_node(-0.1, 51.5, tags(a)), app.store.add_node(-0.0999, 51.5, tags(b))];
+        app.multi = ids.map(ERef::node).to_vec();
+        (Window::new(app), ids)
+    }
+
+    #[test]
+    fn tab_out_of_the_last_field_keeps_focus_and_deletes_nothing() {
+        // A post box's last field is its reference, a box with no suggestions.
+        let post = [("amenity", "post_box")];
+        let (mut w, ids) = two(&post, &post);
+        let p = w.at("Reference Code", 0) + egui::vec2(20.0, 18.0);
+        w.click(p);
+        w.typ("AB1");
+        w.key(Key::Tab);
+        assert!(w.focused(), "after Tab");
+        w.key(Key::Backspace);
+        for id in ids {
+            assert_eq!(w.app.store.cur.nodes.get(&id).expect("still there").tags["ref"], "AB1");
+        }
+        assert!(w.focused(), "after Backspace");
+    }
+
+    #[test]
+    fn add_to_all_from_the_keyboard_moves_on_to_the_key_box() {
+        let post = [("amenity", "post_box")];
+        let (mut w, ids) = two(&post, &post);
+        let p = w.at("key", 0);
+        w.click(p);
+        w.typ("note");
+        w.key(Key::Tab);
+        w.typ("x");
+        w.key(Key::Tab);
+        w.frame(vec![Window::key_event(Key::Space), egui::Event::Text(" ".into())]);
+        w.frame(vec![]);
+        w.typ("oc");
+        w.key(Key::Backspace);
+        assert_eq!(w.app.multi_edit.new_key, "o");
+        assert!(w.focused());
+        assert_eq!(w.app.multi.len(), 2);
+        for id in ids {
+            let tags = &w.app.store.cur.nodes.get(&id).expect("still there").tags;
+            assert_eq!(*tags, [("amenity", "post_box"), ("note", "x")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Tags>());
+        }
+    }
+
+    #[test]
+    fn fields_appearing_above_the_tag_list_leave_focus_in_it() {
+        // A cafe and a bench share no field until both are cafes.
+        let (mut w, ids) = two(&[("amenity", "bench")], &[("amenity", "cafe")]);
+        assert!(!w.texts.iter().any(|t| t.0 == "Fields"));
+        let p = w.at("bench, cafe", 0);
+        w.click(p);
+        w.typ("cafe");
+        w.key(Key::Tab);
+        w.frame(vec![]);
+        for id in ids {
+            assert_eq!(w.app.store.cur.nodes[&id].tags["amenity"], "cafe");
+        }
+        assert!(w.texts.iter().any(|t| t.0 == "Fields"), "the section appeared");
+        assert!(w.focused(), "after adding");
+        w.key(Key::Tab);
+        assert!(w.focused(), "after Tab");
+    }
+}
+
+#[cfg(test)]
+mod remove_focus_tests {
+    use super::super::held_input::panel_harness::Window;
+    use super::*;
+
+    /// Removes the last tag row of two selected nodes from the keyboard,
+    /// then presses Backspace.
+    fn remove_last(tags: &[(&str, &str)]) {
+        let mut app = test_app();
+        let tags: Tags = tags.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let ids = [app.store.add_node(-0.1, 51.5, tags.clone()), app.store.add_node(-0.0999, 51.5, tags.clone())];
+        app.multi = ids.map(ERef::node).to_vec();
+        let mut w = Window::new(app);
+        let p = w.at("lastvalue", 0);
+        w.click(p);
+        w.key(Key::Tab);
+        w.frame(vec![Window::key_event(Key::Space), egui::Event::Text(" ".into())]);
+        w.frame(vec![]);
+        w.key(Key::Backspace);
+        let mut left = tags;
+        left.remove("zz_last");
+        for id in ids {
+            assert_eq!(w.app.store.cur.nodes.get(&id).expect("still there").tags, left);
+        }
+        assert_eq!(w.app.multi.len(), 2);
+        // What is typed next goes into the key box.
+        w.typ("k");
+        assert_eq!(w.app.multi_edit.new_key, "k");
+    }
+
+    #[test]
+    fn removing_the_last_row_from_the_keyboard_moves_on_to_the_key_box() {
+        remove_last(&[("amenity", "bench"), ("zz_last", "lastvalue")]);
+    }
+
+    #[test]
+    fn removing_the_only_row_from_the_keyboard_moves_on_to_the_key_box() {
+        remove_last(&[("zz_last", "lastvalue")]);
     }
 }

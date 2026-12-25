@@ -4,6 +4,7 @@ use super::model::*;
 use super::xml;
 use anyhow::{anyhow, bail, Result};
 use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 /// Debug output never shows the token (see the `Debug` impl below).
@@ -146,6 +147,35 @@ fn default_servers() -> Vec<Server> {
 
 pub const USER_AGENT: &str = concat!("brisk/", env!("CARGO_PKG_VERSION"));
 
+/// The upload was sent, but nothing says whether the server applied it.
+#[derive(Debug)]
+struct NoReply(String);
+
+impl NoReply {
+    fn lost(why: impl std::fmt::Display) -> anyhow::Error {
+        NoReply(format!("no usable reply from the server: {why}")).into()
+    }
+}
+
+impl std::fmt::Display for NoReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoReply {}
+
+/// Every error that leaves open whether an upload went through contains this,
+/// and the file of kept edits keeps such an error for the next start.
+pub const MAYBE_SAVED: &str = "The edits may already be saved";
+
+/// The unit of the waits (2, 4 and 8) for a changeset whose upload got no
+/// reply to be closed.
+const SETTLE_WAIT: Duration = if cfg!(test) { Duration::from_millis(5) } else { Duration::from_secs(1) };
+
+/// The most nodes asked for in one request: more make the URL too long.
+const NODES_PER_REQUEST: usize = 150;
+
 #[derive(Clone)]
 pub struct Api {
     pub server: Server,
@@ -242,8 +272,12 @@ impl Api {
             };
             match self.agent.get(&self.url(&path)).call() {
                 Ok(resp) => {
-                    let g = xml::parse_osm(&Self::read_body(resp)?)?;
-                    out.push((*r, g.get(*r)));
+                    let (g, hidden) = xml::parse_osm_answer(&Self::read_body(resp)?)?;
+                    let e = g.get(*r);
+                    if e.is_none() && !hidden.contains(r) {
+                        bail!("the answer about {r} doesn't list it");
+                    }
+                    out.push((*r, e));
                     for n in g.nodes.into_values() {
                         extra.nodes.insert(n.id, n);
                     }
@@ -253,6 +287,62 @@ impl Api {
             }
         }
         Ok((out, extra))
+    }
+
+    /// The nodes that your changed and new ways (`mine`) need and that are
+    /// deleted on the server. Asked about: each loaded node such a way lists
+    /// and none of the server's ways among the answers does, unless the
+    /// answers to `latest` (`theirs` and `nodes`) already say whether it is
+    /// there.
+    pub fn deleted_nodes(&self, mine: &[Entity], theirs: &[(ERef, Option<Entity>)], nodes: &Graph) -> Result<Vec<Id>> {
+        let answers: HashMap<ERef, &Option<Entity>> = theirs.iter().map(|(r, e)| (*r, e)).collect();
+        // What any of the server's ways lists is there: after a long road is
+        // split, the new half's nodes are still in the old one.
+        let there: HashSet<Id> = theirs
+            .iter()
+            .filter_map(|(_, e)| match e {
+                Some(Entity::Way(w)) => Some(&w.nodes),
+                _ => None,
+            })
+            .flatten()
+            .copied()
+            .collect();
+        let mut dropped = std::collections::BTreeSet::new();
+        let mut gone = Vec::new();
+        for m in mine {
+            let Entity::Way(w) = m else { continue };
+            for &n in w.nodes.iter().filter(|n| **n > 0 && !there.contains(n) && !nodes.nodes.contains_key(n)) {
+                match answers.get(&ERef::node(n)) {
+                    Some(None) => gone.push(n),
+                    Some(Some(_)) => {}
+                    None => {
+                        dropped.insert(n);
+                    }
+                }
+            }
+        }
+        gone.sort_unstable();
+        gone.dedup();
+        if dropped.is_empty() {
+            return Ok(gone);
+        }
+        self.osm_only()?;
+        // Many at once: a split road can leave hundreds of nodes, and the
+        // server limits how often it may be asked.
+        for chunk in dropped.into_iter().collect::<Vec<_>>().chunks(NODES_PER_REQUEST) {
+            let list = chunk.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(",");
+            let resp = Self::check(self.agent.get(&self.url(&format!("nodes?nodes={list}"))).call())?;
+            // Deleted nodes come back as not visible.
+            let (there, hidden) = xml::parse_osm_answer(&Self::read_body(resp)?)?;
+            for &id in chunk {
+                if hidden.contains(&ERef::node(id)) {
+                    gone.push(id);
+                } else if !there.nodes.contains_key(&id) {
+                    bail!("the answer doesn't list node {id}");
+                }
+            }
+        }
+        Ok(gone)
     }
 
     /// The OSM API calls only work on OSM servers.
@@ -276,8 +366,28 @@ impl Api {
         let req = self
             .auth(self.agent.post(&self.url(&format!("changeset/{changeset}/upload"))))?
             .set("Content-Type", "text/xml");
-        let resp = Self::check(req.send_string(osmchange))?;
-        xml::parse_diff_result(&Self::read_body(resp)?)
+        use ureq::ErrorKind;
+        let sent = req.send_string(osmchange);
+        let status = match &sent {
+            Err(ureq::Error::Status(code, _)) => Some(*code),
+            _ => None,
+        };
+        let resp = match sent {
+            // A connection that was never made sent nothing.
+            Err(ureq::Error::Transport(t)) if !matches!(t.kind(), ErrorKind::Dns | ErrorKind::ConnectionFailed) => return Err(NoReply::lost(t)),
+            // A gateway giving up: the server behind it may still apply it.
+            r => Self::check(r).map_err(|e| if matches!(status, Some(502 | 504)) { NoReply(e.to_string()).into() } else { e })?,
+        };
+        Self::read_body(resp).and_then(|body| xml::parse_diff_result(&body)).map_err(NoReply::lost)
+    }
+
+    /// How many changes a changeset holds, and whether it is still open
+    /// (`None` if the server doesn't say).
+    fn changeset_state(&self, changeset: i64) -> Result<(u64, Option<bool>)> {
+        let body = Self::check(self.agent.get(&self.url(&format!("changeset/{changeset}"))).call())?.into_string()?;
+        let attr = |name: &str| body.split(&format!(" {name}=\"")).nth(1).and_then(|s| s.split('"').next());
+        let count = attr("changes_count").and_then(|s| s.parse().ok()).ok_or_else(|| anyhow!("no changes_count in changeset {changeset}"))?;
+        Ok((count, attr("open").map(|v| v != "false")))
     }
 
     pub fn close_changeset(&self, changeset: i64) -> Result<()> {
@@ -301,6 +411,8 @@ impl Api {
     }
 
     /// Creates a changeset, uploads one osmChange built for it, and closes it.
+    /// If the reply was lost but the changeset holds the edits, that is a
+    /// success with no rows.
     pub fn upload_changes(
         &self,
         tags: &Tags,
@@ -312,8 +424,35 @@ impl Api {
         let osc = xml::write_osmchange(cs, create, modify, delete);
         let result = self.upload(cs, &osc);
         // Close even when the upload failed, so no changeset is left open.
-        let closed = self.close_changeset(cs);
-        let rows = result?;
+        let mut closed = self.close_changeset(cs);
+        let rows = match result {
+            // Sent, with no answer: the changeset says whether it arrived.
+            // While the server is still applying the upload it counts no
+            // changes and can't be closed, so none is final only once closed.
+            Err(e) if e.is::<NoReply>() => {
+                let mut waits = [2, 4, 8].into_iter();
+                let mut did_close = closed.is_ok();
+                loop {
+                    match self.changeset_state(cs) {
+                        Ok((n, open)) if n > 0 => {
+                            if open == Some(false) {
+                                closed = Ok(());
+                            }
+                            break Vec::new();
+                        }
+                        Ok((_, open)) if !open.unwrap_or(!did_close) => return Err(e),
+                        _ => {}
+                    }
+                    let Some(wait) = waits.next() else {
+                        bail!("{e}. {MAYBE_SAVED} in changeset {cs}: check it before uploading again")
+                    };
+                    std::thread::sleep(SETTLE_WAIT * wait);
+                    closed = self.close_changeset(cs);
+                    did_close |= closed.is_ok();
+                }
+            }
+            r => r?,
+        };
         // The edits are on the server now: a failed close must not read as
         // a failed upload, or they would be sent again. The server closes
         // an idle changeset itself within the hour.
@@ -325,7 +464,7 @@ impl Api {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
@@ -343,12 +482,12 @@ mod tests {
         assert!(!other.can_upload());
     }
 
-    type Seen = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+    pub(crate) type Seen = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 
     /// A one-shot local HTTP server: answers each request with the next
     /// canned (status, body), or drops the connection for status 0. The
     /// request lines it got ("PUT /api/0.6/...") are kept in order.
-    fn serve_seen(answers: Vec<(u16, &'static str)>) -> (String, Seen) {
+    pub(crate) fn serve_seen(answers: Vec<(u16, &'static str)>) -> (String, Seen) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", l.local_addr().unwrap());
         let seen = Seen::default();
@@ -383,11 +522,11 @@ mod tests {
         (url, seen)
     }
 
-    fn serve(answers: Vec<(u16, &'static str)>) -> String {
+    pub(crate) fn serve(answers: Vec<(u16, &'static str)>) -> String {
         serve_seen(answers).0
     }
 
-    fn api(url: String) -> Api {
+    pub(crate) fn api(url: String) -> Api {
         Api::new(Server { name: "test".into(), url, token: Some("t".into()), ..Default::default() })
     }
 
@@ -453,5 +592,150 @@ mod tests {
         let s = Server { name: "t".into(), url: "http://localhost:3000".into(), token: Some("t".into()), ..Default::default() };
         let api = Api::new(s);
         assert!(api.auth(api.agent.get(&api.url("user/details"))).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::tests::{api, serve, serve_seen};
+    use super::*;
+
+    const CUT: &str = r#"<diffResult><node old_id="-1" new_id="9" new_version="1"/>"#;
+    const HOLDS: &str = r#"<osm><changeset id="42" changes_count="3"/></osm>"#;
+    const EMPTY: &str = r#"<osm><changeset id="42" changes_count="0"/></osm>"#;
+
+    fn upload(answers: Vec<(u16, &'static str)>) -> Result<(i64, Vec<xml::DiffRow>)> {
+        api(serve(answers)).upload_changes(&Tags::new(), &[], &[], &[])
+    }
+
+    #[test]
+    fn a_lost_reply_is_a_success_when_the_changeset_holds_the_edits() {
+        for reply in [(200, CUT), (200, "<html>sign in to the wifi</html>"), (0, "")] {
+            let (url, seen) = serve_seen(vec![(200, "42"), reply, (200, ""), (200, HOLDS)]);
+            let (cs, rows) = api(url).upload_changes(&Tags::new(), &[], &[], &[]).unwrap();
+            assert_eq!((cs, rows.len()), (42, 0));
+            assert_eq!(seen.lock().unwrap().last().unwrap(), "GET /api/0.6/changeset/42");
+        }
+    }
+
+    #[test]
+    fn a_lost_reply_is_a_failure_when_the_changeset_is_empty() {
+        let e = upload(vec![(200, "42"), (200, CUT), (200, ""), (200, EMPTY)]).unwrap_err().to_string();
+        assert!(!e.contains("may already"), "{e}");
+    }
+
+    #[test]
+    fn a_lost_reply_says_so_when_the_changeset_cannot_be_read() {
+        let e = upload(vec![(200, "42"), (0, ""), (200, ""), (500, "")]).unwrap_err().to_string();
+        assert!(e.contains("may already be saved in changeset 42"), "{e}");
+    }
+
+    #[test]
+    fn a_gateway_answer_is_checked_against_the_changeset() {
+        for code in [502, 504] {
+            let (cs, _) = upload(vec![(200, "42"), (code, "Gateway Time-out"), (200, ""), (200, HOLDS)]).unwrap();
+            assert_eq!(cs, 42);
+            let e = upload(vec![(200, "42"), (code, "Gateway Time-out"), (200, ""), (200, EMPTY)]).unwrap_err().to_string();
+            assert_eq!(e, format!("HTTP {code}: Gateway Time-out"));
+        }
+    }
+
+    #[test]
+    fn a_refused_upload_does_not_ask_for_the_changeset() {
+        for code in [409, 412] {
+            let (url, seen) = serve_seen(vec![(200, "42"), (code, "no"), (200, ""), (200, HOLDS)]);
+            let e = api(url).upload_changes(&Tags::new(), &[], &[], &[]).unwrap_err().to_string();
+            assert_eq!(e, format!("HTTP {code}: no"));
+            assert_eq!(seen.lock().unwrap().len(), 3, "create, upload, close");
+        }
+    }
+
+    #[test]
+    fn finds_the_nodes_of_a_changed_way_that_the_server_deleted() {
+        let way = |nodes: &[Id]| Entity::Way(Way { id: 10, version: 1, nodes: nodes.to_vec(), tags: Tags::new() });
+        // Node 2 is gone; node 4 is only out of the way.
+        let nodes = r#"<osm><node id="2" version="2" visible="false"/><node id="4" version="1" lat="0" lon="0"/></osm>"#;
+        let a = api(serve(vec![(200, nodes)]));
+        let gone = a.deleted_nodes(&[way(&[1, -1, 2, 4, 3])], &[(ERef::way(10), Some(way(&[1, 3])))], &Graph::default()).unwrap();
+        assert_eq!(gone, [2]);
+    }
+}
+
+#[cfg(test)]
+mod lost_reply_tests {
+    use super::tests::{api, serve_seen};
+    use super::*;
+
+    const CUT: (u16, &str) = (200, "<diffResult>");
+    const IN_USE: (u16, &str) = (409, "The changeset is in use");
+    const OPEN: (u16, &str) = (200, r#"<osm><changeset id="42" open="true" changes_count="0"/></osm>"#);
+    const SHUT: (u16, &str) = (200, r#"<osm><changeset id="42" open="false" changes_count="0"/></osm>"#);
+    const HOLDS: (u16, &str) = (200, r#"<osm><changeset id="42" open="false" changes_count="3"/></osm>"#);
+
+    /// Create, a lost reply, then `after`: the outcome and the requests made.
+    fn upload(after: &[(u16, &'static str)]) -> (Result<(i64, Vec<xml::DiffRow>)>, Vec<String>) {
+        let (url, seen) = serve_seen([&[(200, "42"), CUT], after].concat());
+        let got = api(url).upload_changes(&Tags::new(), &[], &[], &[]);
+        let seen = seen.lock().unwrap().clone();
+        (got, seen)
+    }
+
+    #[test]
+    fn a_server_still_applying_the_upload_is_asked_again() {
+        let (got, seen) = upload(&[IN_USE, OPEN, (200, ""), HOLDS]);
+        assert_eq!(got.unwrap().0, 42);
+        assert_eq!(seen[2..], ["PUT /api/0.6/changeset/42/close", "GET /api/0.6/changeset/42", "PUT /api/0.6/changeset/42/close", "GET /api/0.6/changeset/42"]);
+    }
+
+    #[test]
+    fn an_empty_changeset_counts_only_once_closed() {
+        for after in [&[IN_USE, OPEN, (200, ""), SHUT][..], &[IN_USE, SHUT][..]] {
+            let e = upload(after).0.unwrap_err().to_string();
+            assert!(e.starts_with("no usable reply") && !e.contains("may already"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_changeset_that_never_closes_may_hold_the_edits() {
+        let (got, seen) = upload(&[IN_USE, OPEN].repeat(4));
+        let e = got.unwrap_err().to_string();
+        assert!(e.contains("may already be saved in changeset 42"), "{e}");
+        assert_eq!(seen.len(), 2 + 8, "close and read, then three more times");
+    }
+}
+
+#[cfg(test)]
+mod deleted_nodes_tests {
+    use super::tests::{api, serve_seen};
+    use super::*;
+
+    #[test]
+    fn nodes_that_left_a_way_are_asked_about_in_batches() {
+        for count in [0, 3, 200] {
+            let ids: Vec<Id> = (1..=count).collect();
+            let way = |nodes: &[Id]| Entity::Way(Way { id: 10, version: 1, nodes: nodes.to_vec(), tags: Tags::new() });
+            // Every third node is deleted, the rest are only out of the way.
+            let answers: Vec<(u16, &'static str)> = ids
+                .chunks(150)
+                .map(|c| {
+                    let nodes: String = c
+                        .iter()
+                        .map(|id| match id % 3 {
+                            0 => format!(r#"<node id="{id}" version="2" visible="false"/>"#),
+                            _ => format!(r#"<node id="{id}" version="1" visible="true" lat="0" lon="0"/>"#),
+                        })
+                        .collect();
+                    (200, &*format!("<osm>{nodes}</osm>").leak())
+                })
+                .collect();
+            let (url, seen) = serve_seen(answers);
+            let gone = api(url).deleted_nodes(&[way(&ids)], &[(ERef::way(10), Some(way(&[])))], &Graph::default()).unwrap();
+            assert_eq!(gone, ids.iter().copied().filter(|id| id % 3 == 0).collect::<Vec<_>>(), "{count}");
+            let asked: Vec<String> = ids
+                .chunks(150)
+                .map(|c| format!("GET /api/0.6/nodes?nodes={}", c.iter().map(Id::to_string).collect::<Vec<_>>().join(",")))
+                .collect();
+            assert_eq!(*seen.lock().unwrap(), asked, "{count}");
+        }
     }
 }

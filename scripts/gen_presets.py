@@ -79,6 +79,8 @@ for pid, p in presets.items():
         used.add(icon)
     if p.get("addTags"):
         entry["addTags"] = p["addTags"]
+    if p.get("replacement"):
+        entry["replacement"] = p["replacement"]
     if "matchScore" in p:
         entry["score"] = p["matchScore"]
     if p.get("searchable") is False:

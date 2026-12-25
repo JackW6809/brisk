@@ -91,7 +91,7 @@ impl App {
             return None;
         }
         let tol = self.tol();
-        if self.index.nearest_node(w, tol, |id| self.node_editable(id) || nodes.contains(&id)).is_some()
+        if self.index.nearest_node(w, tol, |id| self.node_snappable(id) && super::line_may_use(&self.presets, &self.store, id) || nodes.contains(&id)).is_some()
             || self.index.nearest_segment(&self.store, w, tol, |x| x != wid && self.way_snappable(x)).is_some()
         {
             return None;

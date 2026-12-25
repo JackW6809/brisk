@@ -29,13 +29,16 @@ impl Style {
 
     /// The style a locale name ("en_GB", "en-US", "de_DE.UTF-8") implies.
     pub fn for_locale(locale: &str) -> Style {
-        let l = locale.split(['.', '@']).next().unwrap_or("").replace('-', "_");
+        let (name, extra) = locale.split_once('@').unwrap_or((locale, ""));
+        let l = name.split('.').next().unwrap_or("").replace('-', "_");
         let mut parts = l.split('_');
         let lang = parts.next().unwrap_or("").to_ascii_lowercase();
-        let region = parts.next_back().unwrap_or("").to_ascii_uppercase();
+        // macOS adds "@rg=gbzzzz" when the region isn't the language's own.
+        let set_apart = extra.split(';').find_map(|k| k.strip_prefix("rg=")).and_then(|v| v.get(..2));
+        let region = set_apart.or_else(|| parts.next_back()).unwrap_or("").to_ascii_uppercase();
         let order = if matches!(region.as_str(), "US" | "PH" | "FM" | "PW" | "MH") {
             Order::Mdy
-        } else if matches!(lang.as_str(), "zh" | "ja" | "ko" | "hu" | "lt" | "mn") || l == "sv_SE" || region == "CA" {
+        } else if matches!(lang.as_str(), "zh" | "ja" | "ko" | "hu" | "lt" | "mn") || (lang == "sv" && region == "SE") || region == "CA" {
             Order::Ymd
         } else {
             Order::Dmy
@@ -110,7 +113,8 @@ impl Style {
 
     /// Reads a typed date and time: this style, or YYYY-MM-DD (a 4-digit
     /// first number). The time may be 24-hour or have am/pm; none is
-    /// midnight. Returns (year, month, day, hour, minute).
+    /// midnight. Returns (year, month, day, hour, minute). Anything that could
+    /// be read two ways is None: a wrong time does more harm than a refusal.
     pub fn parse(&self, text: &str) -> Option<(i64, i64, i64, i64, i64)> {
         let t = text.trim().to_ascii_lowercase();
         let split = t.find(|c: char| c.is_whitespace() || c == ',' || c == 't').unwrap_or(t.len());
@@ -119,35 +123,28 @@ impl Style {
         if nums.len() != 3 {
             return None;
         }
-        let n = |s: &str| s.parse::<i64>().ok();
-        let (y, m, d) = if nums[0].len() == 4 {
-            (n(nums[0])?, n(nums[1])?, n(nums[2])?)
-        } else {
-            match self.order {
-                Order::Mdy => (n(nums[2])?, n(nums[0])?, n(nums[1])?),
-                _ => (n(nums[2])?, n(nums[1])?, n(nums[0])?),
-            }
+        let (yi, mi, di) = match self.order {
+            _ if nums[0].len() == 4 => (0, 1, 2),
+            Order::Mdy => (2, 0, 1),
+            Order::Dmy => (2, 1, 0),
+            Order::Ymd => (0, 1, 2),
         };
-        let y = if nums[0].len() != 4 && y < 100 { 2000 + y } else { y };
-        let mut time = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',' || c == 't').trim().replace('.', "");
-        let mut half = None;
-        for (suffix, pm) in [("am", false), ("pm", true), ("a", false), ("p", true)] {
-            if let Some(x) = time.strip_suffix(suffix) {
-                half = Some(pm);
-                time = x.trim().to_string();
-                break;
-            }
+        if !matches!(nums[yi].len(), 2 | 4) || nums[mi].len() > 2 || nums[di].len() > 2 {
+            return None;
         }
-        let (h, mi) = if time.is_empty() {
-            if half.is_some() {
-                return None;
-            }
-            (0, 0)
-        } else {
-            let (h, mi) = time.split_once(':').unwrap_or((time.as_str(), "0"));
-            let mi = mi.get(..2).unwrap_or(mi);
-            (h.trim().parse::<i64>().ok()?, mi.trim().parse::<i64>().ok()?)
+        let n = |i: usize| nums[i].parse::<i64>().ok();
+        let y = n(yi)? + if nums[yi].len() == 2 { 2000 } else { 0 };
+        let (m, d) = (n(mi)?, n(di)?);
+        let time = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',' || c == 't').trim();
+        // Only am or pm may follow the digits, so a time zone isn't dropped.
+        let (digits, suffix) = time.split_at(time.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(time.len()));
+        let half = match suffix.replace('.', "").as_str() {
+            "" => None,
+            "am" | "a" => Some(false),
+            "pm" | "p" => Some(true),
+            _ => return None,
         };
+        let (h, mi) = if time.is_empty() { (0, 0) } else { clock(digits.trim())? };
         let h = match half {
             Some(pm) if (1..=12).contains(&h) => h % 12 + if pm { 12 } else { 0 },
             Some(_) => return None,
@@ -159,6 +156,26 @@ impl Style {
         parse_date(&format!("{y:04}-{m:02}-{d:02}"))?;
         Some((y, m, d, h, mi))
     }
+}
+
+/// Hour and minute from "17:45", "17.45", "1745", "545" or "17".
+fn clock(text: &str) -> Option<(i64, i64)> {
+    // A dot stands for the colon only right between two digits.
+    if text.contains(" .") || text.contains(". ") {
+        return None;
+    }
+    let parts: Vec<&str> = text.split([':', '.']).map(str::trim).collect();
+    if !parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    let (h, mi) = match parts[..] {
+        [h] if h.len() <= 2 => (h, "0"),
+        [hm] if hm.len() <= 4 => hm.split_at(hm.len() - 2),
+        // Seconds only when they are zero and so change nothing.
+        [h, mi] | [h, mi, "00"] if h.len() <= 2 && mi.len() == 2 => (h, mi),
+        _ => return None,
+    };
+    Some((h.parse().ok()?, mi.parse().ok()?))
 }
 
 /// This computer's style (read once). Unit tests use ISO, so their
@@ -326,5 +343,102 @@ mod tests {
         let st = Style::for_locale("en_GB").with_pattern("d.M.yy");
         assert_eq!(st.order, Order::Dmy);
         assert_eq!(st.sep, '.');
+    }
+}
+
+#[cfg(test)]
+mod dates_tests {
+    use super::*;
+
+    #[test]
+    fn a_dot_between_digits_is_a_colon() {
+        let gb = Style::for_locale("en_GB");
+        for t in ["09/12/2026 00.15", "09/12/2026 0.15", "09/12/2026 0015", "09/12/2026 015", "09/12/2026 00:15"] {
+            assert_eq!(gb.parse(t), Some((2026, 12, 9, 0, 15)), "{t}");
+        }
+        for t in ["09/12/2026 9.30 a.m.", "09/12/2026 9.30a.m.", "09/12/2026 930am"] {
+            assert_eq!(gb.parse(t), Some((2026, 12, 9, 9, 30)), "{t}");
+        }
+        for t in ["09/12/2026 5.45 p.m.", "09/12/2026 545 PM", "09/12/2026, 17.45", "09/12/2026 1745", "09/12/2026 17:45:00"] {
+            assert_eq!(gb.parse(t), Some((2026, 12, 9, 17, 45)), "{t}");
+        }
+        assert_eq!(gb.parse("09/12/2026 0001"), Some((2026, 12, 9, 0, 1)));
+        assert_eq!(gb.parse("09/12/2026 7"), Some((2026, 12, 9, 7, 0)));
+    }
+
+    #[test]
+    fn a_time_that_is_not_certain_is_refused() {
+        let gb = Style::for_locale("en_GB");
+        for t in [
+            "1.5", "7:5", "17:455", "17455", "2460", "1299", "975", "0.10.1", "9 . 30", "9..30", ".930", "930.",
+            "10:00+02:00", "17:45Z", "17:45 utc", "17:45 bst", "17:45:30", "17:45 to 18:45", "+5:00", "5:+5", "13.00 pm", "pm",
+        ] {
+            assert_eq!(gb.parse(&format!("24/07/2026 {t}")), None, "{t}");
+        }
+        assert_eq!(gb.parse("2026-07-24T17:45:00Z"), None);
+        // Dates: a year is two or four digits, a month and a day one or two.
+        for t in ["04/03/6", "04/03/126", "004/03/2026", "2026-003-04"] {
+            assert_eq!(gb.parse(t), None, "{t}");
+        }
+    }
+
+    #[test]
+    fn a_two_digit_year_comes_first_in_year_first_styles() {
+        for l in ["ja_JP", "sv_SE", "hu_HU", "en_CA", "zh_CN"] {
+            let st = Style::for_locale(l);
+            assert_eq!(st.parse("26/12/09 10:00"), Some((2026, 12, 9, 10, 0)), "{l}");
+            // The year last, in a year-first style: day or month first is anyone's guess.
+            assert_eq!(st.parse("03/04/2026"), None, "{l}");
+        }
+        assert_eq!(Style::ISO.parse("26-12-31 18:00"), Some((2026, 12, 31, 18, 0)));
+        assert_eq!(Style::for_locale("en_GB").parse("26-12-31 18:00"), Some((2031, 12, 26, 18, 0)));
+    }
+
+    #[test]
+    fn the_region_set_apart_from_the_language() {
+        let gb = Style::for_locale("en_GB");
+        let us = Style::for_locale("en_US");
+        assert_eq!(Style::for_locale("en_US@rg=gbzzzz"), gb);
+        assert_eq!(Style::for_locale("en_GB@rg=uszzzz"), us);
+        assert_eq!(Style::for_locale("en_GB@calendar=gregorian;rg=uszzzz"), us);
+        assert_eq!(Style::for_locale("en_US@rg=gbzzzz").parse("03/04/2026"), Some((2026, 4, 3, 0, 0)));
+        assert_eq!(Style::for_locale("en_US@calendar=gregorian"), us);
+    }
+
+    /// Every style Brisk knows writes a time, which is typed back as written
+    /// and in the other ways people write it.
+    #[test]
+    fn every_style_reads_back_what_it_writes() {
+        let locales = [
+            "en_US", "en_GB", "en_CA", "fr_CA", "en_AU", "en_IN", "en_PH", "de_DE.UTF-8", "fr_FR", "es_MX", "nl_NL",
+            "sv_SE", "ja_JP", "zh_CN", "ko_KR", "hu_HU", "lt_LT", "en_US@rg=gbzzzz", "en_GB@rg=uszzzz",
+        ];
+        let mut styles: Vec<Style> = locales.iter().map(|l| Style::for_locale(l)).collect();
+        for order in [Order::Dmy, Order::Mdy, Order::Ymd] {
+            for sep in ['/', '.', '-'] {
+                for (h12, upper) in [(false, false), (true, false), (true, true)] {
+                    styles.push(Style { order, sep, h12, upper });
+                }
+            }
+        }
+        let dates = [(2026, 1, 1), (2026, 3, 4), (2026, 12, 9), (2026, 12, 31), (2028, 2, 29), (2031, 10, 11)];
+        for st in styles {
+            for (y, m, d) in dates {
+                for h in 0..24 {
+                    for mi in [0, 1, 5, 10, 15, 22, 30, 45, 59] {
+                        let want = Some((y, m, d, h, mi));
+                        let full = st.format(y, m, d, h, mi);
+                        let (date, time) = full.split_once(' ').unwrap();
+                        let short_date = date.replace(&y.to_string(), &(y % 100).to_string());
+                        for date in [date, short_date.as_str()] {
+                            for time in [time.to_string(), time.replace(':', "."), time.replace(':', "")] {
+                                let text = format!("{date} {time}");
+                                assert_eq!(st.parse(&text), want, "{st:?} {text:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

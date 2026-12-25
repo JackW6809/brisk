@@ -87,7 +87,19 @@ pub fn next_number(value: &str, step: i32) -> Option<String> {
 }
 
 /// OSM address parts that belong to one building or flat and are not copied.
-const OWN: [&str; 6] = ["addr:housenumber", "addr:housename", "addr:unit", "addr:flats", "addr:door", "addr:floor"];
+const OWN: [&str; 11] = [
+    "addr:housenumber",
+    "addr:housename",
+    "addr:unit",
+    "addr:flats",
+    "addr:door",
+    "addr:floor",
+    "addr:conscriptionnumber",
+    "addr:streetnumber",
+    "addr:provisionalnumber",
+    "addr:full",
+    "addr:suite",
+];
 
 fn osm_number(tags: &Tags) -> Option<&String> {
     tags.get("addr:housenumber").filter(|v| !v.trim().is_empty())
@@ -213,5 +225,20 @@ mod tests {
         assert_eq!(t, tags(&[("addr:housenumber", "14"), ("addr:street", "High Street"), ("addr:postcode", "AB1 2HX"), ("addr:city", "Ashford"), ("building", "house")]));
         assert_eq!(next_tags(&tags(&[("addr:housenumber", "Flat A")]), 2, &[]), None);
         assert_eq!(next_tags(&tags(&[("shop", "yes")]), 2, &[]), None);
+    }
+}
+
+#[cfg(test)]
+mod inspector_fix_tests {
+    use super::*;
+
+    #[test]
+    fn numbers_of_one_house_are_not_copied() {
+        let mut last: Tags = [("addr:housenumber", "123"), ("addr:place", "Lhota")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        for k in ["addr:conscriptionnumber", "addr:streetnumber", "addr:provisionalnumber", "addr:full", "addr:suite"] {
+            last.insert(k.into(), "123".into());
+        }
+        let next = next_tags(&last, 1, &[]).unwrap();
+        assert_eq!(next.keys().collect::<Vec<_>>(), ["addr:housenumber", "addr:place"]);
     }
 }

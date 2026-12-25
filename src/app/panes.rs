@@ -64,13 +64,49 @@ impl App {
         self.rail_prev = (self.rail_sel(), self.pane);
     }
 
-    /// Unfolds the panel when something is selected or a pane is opened
-    /// from anywhere, and folds it away when the selection is dropped with
-    /// no pane open, so the map gets the room back.
-
     // ------------------------------------------------------------ side panel
 
+    /// A button pressed from the keyboard may go with what it removed, egui
+    /// would then drop its focus, and the next Backspace would delete the
+    /// selected feature. An unseen widget of the panel takes the focus over.
+    fn hold_focus(&self, ui: &mut egui::Ui) {
+        let hold = egui::Id::new("side_panel_focus");
+        let pass = ui.ctx().cumulative_pass_nr();
+        let selected = self.selected.is_some() || self.multi.len() >= 2;
+        let mut focus = ui.memory(|m| m.focused());
+        // The control pressed, and the last pass it had the focus in.
+        if let Some((id, seen)) = ui.data(|d| d.get_temp::<(egui::Id, u64)>(hold)) {
+            if focus == Some(id) {
+                ui.data_mut(|d| d.insert_temp(hold, (id, pass)));
+            } else {
+                // Only right after: the panel may have been folded since.
+                // Still drawn means it gave the focus up itself (a text box).
+                if focus.is_none() && selected && seen + 1 == pass && ui.ctx().read_response(id).is_none_or(|r| !r.sense.is_focusable()) {
+                    ui.memory_mut(|m| m.request_focus(hold));
+                    focus = Some(hold);
+                }
+                ui.data_mut(|d| d.remove::<(egui::Id, u64)>(hold));
+            }
+        }
+        if focus == Some(hold) {
+            // Not drawn with nothing selected, so egui lets go of it.
+            if selected {
+                ui.interact(Rect::from_min_size(ui.cursor().min, egui::Vec2::ZERO), hold, Sense::focusable_noninteractive());
+            }
+        } else if ui.input(|i| i.key_pressed(Key::Space) || i.key_pressed(Key::Enter)) {
+            // Asked only now: reading a response can take the focus away.
+            if let Some(r) = focus.and_then(|id| ui.ctx().read_response(id)) {
+                // Floating windows may lie over the panel; its popups count.
+                let in_panel = r.layer_id.order != egui::Order::Middle && ui.clip_rect().x_range().contains(r.rect.center().x) && r.rect.center().y >= ui.clip_rect().top();
+                if in_panel {
+                    ui.data_mut(|d| d.insert_temp(hold, (r.id, pass)));
+                }
+            }
+        }
+    }
+
     pub(super) fn side_panel(&mut self, ui: &mut egui::Ui, view: Rect) {
+        self.hold_focus(ui);
         if self.multi.len() >= 2 {
             self.multi_ui(ui);
             return;
@@ -154,8 +190,19 @@ impl App {
                         self.features.set(g.key, on);
                         changed = true;
                     }
-                    // The colour the dataset draws this group's lines in.
-                    if let Some(c) = self.features.dataset().and_then(|d| d.group_swatch(g.key)) {
+                    // The colours the dataset draws this group's lines in, side by side.
+                    let stripes = self.features.dataset().map(|d| d.group_swatch_stripes(g.key)).unwrap_or_default();
+                    if !stripes.is_empty() {
+                        let width = (3.0 * stripes.len() as f32).max(18.0);
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 10.0), egui::Sense::hover());
+                        let step = rect.width() / stripes.len() as f32;
+                        for (i, c) in stripes.iter().enumerate() {
+                            let [r, gr, b] = [(c >> 16) as u8, (c >> 8) as u8, *c as u8];
+                            let y = rect.center().y;
+                            let (x0, x1) = (rect.left() + step * i as f32, rect.left() + step * (i + 1) as f32);
+                            ui.painter().line_segment([egui::pos2(x0, y), egui::pos2(x1, y)], egui::Stroke::new(2.5_f32, egui::Color32::from_rgb(r, gr, b)));
+                        }
+                    } else if let Some(c) = self.features.dataset().and_then(|d| d.group_swatch(g.key)) {
                         let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 10.0), egui::Sense::hover());
                         let [r, gr, b] = [(c >> 16) as u8, (c >> 8) as u8, c as u8];
                         ui.painter().line_segment([rect.left_center(), rect.right_center()], egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(r, gr, b)));
@@ -310,11 +357,11 @@ impl App {
         ui.label(RichText::new("Loading").strong());
         ui.checkbox(&mut self.auto_load, "Load data as I move the map (zoom 16+)");
         if ui.button("Load data in view").clicked() {
-            let tiles = self.visible_load_tiles(view);
-            if tiles.len() > 64 {
-                self.status = format!("View too large ({} tiles); zoom in", tiles.len());
+            let count = self.visible_load_tile_count(view);
+            if count > 64 {
+                self.status = format!("View too large ({count} tiles); zoom in");
             } else {
-                for t in &tiles {
+                for t in &self.visible_load_tiles(view) {
                     if matches!(self.loaded.get(t), Some(TileLoad::Failed(_))) {
                         self.loaded.remove(t);
                         self.tile_retry.remove(t);
@@ -657,6 +704,8 @@ impl App {
             count(ChangeKind::Delete)
         ));
         self.review_section(ui);
+        // An edit made by hand can settle one too.
+        self.drop_settled_conflicts();
         if !self.conflicts.is_empty() {
             ui.add_space(6.0);
             ui.colored_label(Color32::from_rgb(230, 90, 70), RichText::new("Conflicts with newer server changes").strong());
@@ -671,8 +720,7 @@ impl App {
                         ui.small(format!("• {reason}"));
                     }
                     ui.horizontal(|ui| {
-                        let can_keep = c.remote.is_some() || self.store.cur.get(c.r).is_none();
-                        if ui.add_enabled(can_keep, egui::Button::new("Keep mine")).clicked() {
+                        if ui.add_enabled(c.can_keep(&self.store), egui::Button::new("Keep mine")).clicked() {
                             act = Some((i, Some(true)));
                         }
                         if ui.button("Use theirs").clicked() {
@@ -933,7 +981,7 @@ impl App {
             let issue = self.issues[i].clone();
             self.cam.center = issue.at;
             self.cam.zoom = self.cam.zoom.max(18.5);
-            self.selected = Some(issue.entity);
+            self.select_listed(vec![issue.entity]);
             self.focus_issue = Some(issue.at);
         }
     }
@@ -965,3 +1013,158 @@ const SOURCE_PRESETS: [(&str, &str); 6] = [
     ("streetlevel imagery", "Street-Level Photos"),
     ("osm notes", "OpenStreetMap Notes"),
 ];
+
+#[cfg(test)]
+mod side_focus_tests {
+    use super::super::held_input::panel_harness::Window;
+    use super::*;
+    use eframe::egui::{Event, Modifiers};
+
+    fn tags(kv: &[(&str, &str)]) -> Tags {
+        kv.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    /// A selected node with these tags, in the real window.
+    fn one(t: &[(&str, &str)]) -> (Window, Id) {
+        let mut app = test_app();
+        let id = app.store.add_node(-0.1, 51.5, tags(t));
+        app.selected = Some(ERef::node(id));
+        (Window::new(app), id)
+    }
+
+    fn press(w: &mut Window, key: Key) {
+        let text = (key == Key::Space).then(|| Event::Text(" ".into()));
+        w.frame(std::iter::once(Window::key_event(key)).chain(text).collect());
+        w.frame(vec![]);
+        w.frame(vec![]);
+    }
+
+    /// Removes the last row of the tag table from the keyboard.
+    fn removed_last_tag() -> (Window, Id) {
+        let (mut w, id) = one(&[("amenity", "bench"), ("zz_last", "lastvalue")]);
+        let p = w.at("lastvalue", 0);
+        w.click(p);
+        // Past the button that selects every feature with the tag.
+        w.key(Key::Tab);
+        w.key(Key::Tab);
+        press(&mut w, Key::Space);
+        assert_eq!(w.app.store.cur.nodes[&id].tags, tags(&[("amenity", "bench")]));
+        (w, id)
+    }
+
+    #[test]
+    fn removing_a_tag_from_the_keyboard_keeps_keys_off_the_map() {
+        let (mut w, id) = removed_last_tag();
+        w.key(Key::Backspace);
+        assert!(w.app.store.cur.nodes.contains_key(&id));
+        assert!(w.focused());
+    }
+
+    #[test]
+    fn leaving_a_relation_from_the_keyboard_keeps_keys_off_the_map() {
+        let mut app = test_app();
+        let id = app.store.add_node(-0.1, 51.5, tags(&[("amenity", "bench")]));
+        let member = crate::osm::Member { kind: crate::osm::Kind::Node, id, role: "zz_role".into() };
+        let rel = app.store.new_id();
+        let new = crate::osm::Relation { id: rel, version: 0, members: vec![member], tags: tags(&[("type", "site")]) };
+        app.store.commit("New relation", vec![(ERef::relation(rel), Some(crate::osm::Entity::Relation(new)))]);
+        app.selected = Some(ERef::node(id));
+        let mut w = Window::new(app);
+        // The × comes just before the role box.
+        let p = w.at("zz_role", 0);
+        w.click(p);
+        w.frame(vec![Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::SHIFT }]);
+        w.frame(vec![]);
+        w.frame(vec![]);
+        press(&mut w, Key::Space);
+        assert!(!w.app.store.cur.relations.get(&rel).is_some_and(|r| r.members.iter().any(|m| m.id == id)));
+        w.key(Key::Backspace);
+        assert!(w.app.store.cur.nodes.contains_key(&id));
+    }
+
+    fn command_z(w: &mut Window, modifiers: Modifiers) {
+        w.frame(vec![Event::Key { key: Key::Z, physical_key: None, pressed: true, repeat: false, modifiers }]);
+        w.frame(vec![]);
+    }
+
+    #[test]
+    fn undo_and_redo_work_after_a_removal() {
+        let (mut w, id) = removed_last_tag();
+        command_z(&mut w, Modifiers::COMMAND);
+        assert_eq!(w.app.store.cur.nodes[&id].tags, tags(&[("amenity", "bench"), ("zz_last", "lastvalue")]));
+        assert_eq!(w.app.selected, Some(ERef::node(id)));
+        command_z(&mut w, Modifiers::COMMAND | Modifiers::SHIFT);
+        assert_eq!(w.app.store.cur.nodes[&id].tags, tags(&[("amenity", "bench")]));
+    }
+
+    #[test]
+    fn undo_in_a_text_box_leaves_the_map_alone() {
+        let (mut w, id) = removed_last_tag();
+        let p = w.at("bench", 0);
+        w.click(p);
+        w.typ("x");
+        command_z(&mut w, Modifiers::COMMAND);
+        assert!(w.focused());
+        assert_eq!(w.app.store.cur.nodes[&id].tags, tags(&[("amenity", "bench")]));
+    }
+
+    #[test]
+    fn folding_the_panel_forgets_the_press() {
+        let (mut w, id) = one(&[("amenity", "bench"), ("zz_last", "lastvalue")]);
+        let p = w.at("lastvalue", 0);
+        w.click(p);
+        w.key(Key::Tab);
+        w.key(Key::Tab);
+        w.frame(vec![Window::key_event(Key::Space), Event::Text(" ".into())]);
+        assert_eq!(w.app.store.cur.nodes[&id].tags, tags(&[("amenity", "bench")]));
+        w.app.rail_open = false;
+        for _ in 0..3 {
+            w.frame(vec![]);
+        }
+        w.app.rail_open = true;
+        for _ in 0..3 {
+            w.frame(vec![]);
+        }
+        assert!(!w.focused());
+    }
+
+    #[test]
+    fn a_click_on_the_map_gives_the_keys_back() {
+        let (mut w, _) = removed_last_tag();
+        let p = w.map.center() + egui::vec2(200.0, 200.0);
+        w.click(p);
+        w.key(Key::B);
+        assert!(w.app.pane == Pane::Background);
+    }
+
+    #[test]
+    fn esc_gives_the_keys_back() {
+        let (mut w, id) = removed_last_tag();
+        w.key(Key::Escape);
+        assert!(!w.focused());
+        assert_eq!(w.app.selected, Some(ERef::node(id)));
+        w.key(Key::Backspace);
+        assert!(!w.app.store.cur.nodes.contains_key(&id));
+    }
+
+    #[test]
+    fn tab_goes_on_to_a_control_in_the_panel() {
+        let (mut w, _) = removed_last_tag();
+        w.key(Key::Tab);
+        let id = w.ctx.memory(|m| m.focused()).expect("focus");
+        let r = w.ctx.read_response(id).expect("drawn");
+        let panel = egui::containers::panel::PanelState::load(&w.ctx, egui::Id::new("panel")).expect("open").rect;
+        assert!(panel.contains(r.rect.center()) && r.rect.width() > 0.0, "{:?} outside {panel:?}", r.rect);
+    }
+
+    #[test]
+    fn enter_in_a_box_leaves_the_map_keys_working() {
+        let (mut w, id) = one(&[("amenity", "bench"), ("zz_last", "lastvalue")]);
+        let p = w.at("lastvalue", 0);
+        w.click(p);
+        press(&mut w, Key::Enter);
+        assert!(!w.focused());
+        w.key(Key::Backspace);
+        assert!(!w.app.store.cur.nodes.contains_key(&id));
+    }
+}

@@ -231,8 +231,13 @@ pub fn fetch_detail(issue: &Issue) -> Result<Detail, String> {
 
 /// Marks an issue fixed (`done`) or a false positive.
 pub fn mark(id: &str, done: bool) -> Result<(), String> {
+    mark_at(API, id, done)
+}
+
+/// Osmose offers these two addresses for GET only, as iD asks for them.
+fn mark_at(api: &str, id: &str, done: bool) -> Result<(), String> {
     let what = if done { "done" } else { "false" };
-    reply(agent().post(&format!("{API}/issue/{id}/{what}")).call()).map(|_| ())
+    reply(agent().get(&format!("{api}/issue/{id}/{what}")).call()).map(|_| ())
 }
 
 /// The issue's page on the Osmose website.
@@ -308,5 +313,33 @@ mod tests {
         let v = parse_issues(body).unwrap();
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].id, "7CBC9074-c123");
+    }
+}
+
+#[cfg(test)]
+mod layers_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    #[test]
+    fn marking_an_issue_is_a_get() {
+        for (done, end) in [(true, "done"), (false, "false")] {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let api = format!("http://{}", server.local_addr().unwrap());
+            let asked = std::thread::spawn(move || {
+                let (mut s, _) = server.accept().unwrap();
+                let mut got = Vec::new();
+                let mut buf = [0; 1024];
+                while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = s.read(&mut buf).unwrap();
+                    assert!(n > 0, "the request was cut short");
+                    got.extend_from_slice(&buf[..n]);
+                }
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                String::from_utf8_lossy(&got).lines().next().unwrap_or_default().to_string()
+            });
+            mark_at(&api, "abc", done).unwrap();
+            assert_eq!(asked.join().unwrap(), format!("GET /issue/abc/{end} HTTP/1.1"));
+        }
     }
 }

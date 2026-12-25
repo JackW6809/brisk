@@ -9,6 +9,8 @@ use std::collections::HashMap;
 pub enum Prop {
     Text(String),
     Num(f64),
+    /// A whole number too big for `Num` to hold exactly (a long photo id).
+    Int(i64),
     Bool(bool),
 }
 
@@ -16,6 +18,7 @@ impl Prop {
     pub fn num(&self) -> Option<f64> {
         match self {
             Prop::Num(v) => Some(*v),
+            Prop::Int(v) => Some(*v as f64),
             _ => None,
         }
     }
@@ -29,6 +32,7 @@ impl Prop {
         match self {
             Prop::Bool(b) => *b,
             Prop::Num(v) => *v != 0.0,
+            Prop::Int(v) => *v != 0,
             Prop::Text(s) => s == "true",
         }
     }
@@ -120,6 +124,15 @@ fn zigzag(v: u32) -> i64 {
     ((v >> 1) as i64) ^ -((v & 1) as i64)
 }
 
+/// A whole number: a `Num` while an f64 holds it exactly.
+fn whole(v: i64) -> Prop {
+    if v.unsigned_abs() <= 1 << 53 {
+        Prop::Num(v as f64)
+    } else {
+        Prop::Int(v)
+    }
+}
+
 fn value(b: &[u8]) -> Result<Option<Prop>> {
     let mut r = Reader::new(b);
     let mut out = None;
@@ -128,9 +141,9 @@ fn value(b: &[u8]) -> Result<Option<Prop>> {
             (1, Field::Bytes(s)) => Some(Prop::Text(String::from_utf8_lossy(s).into_owned())),
             (2, Field::Bytes(s)) if s.len() == 4 => Some(Prop::Num(f32::from_le_bytes(s.try_into().unwrap()) as f64)),
             (3, Field::Bytes(s)) if s.len() == 8 => Some(Prop::Num(f64::from_le_bytes(s.try_into().unwrap()))),
-            (4 | 5, Field::Varint(v)) => Some(Prop::Num(v as i64 as f64)),
+            (4 | 5, Field::Varint(v)) => Some(whole(v as i64)),
             // sint64: zigzag over all 64 bits.
-            (6, Field::Varint(v)) => Some(Prop::Num(((v >> 1) as i64 ^ -((v & 1) as i64)) as f64)),
+            (6, Field::Varint(v)) => Some(whole((v >> 1) as i64 ^ -((v & 1) as i64))),
             (7, Field::Varint(v)) => Some(Prop::Bool(v != 0)),
             _ => out,
         };

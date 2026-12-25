@@ -63,7 +63,7 @@ fn stack_item(store: &crate::osm::Store, features: &crate::features::Filter, n: 
             None => crate::stacks::default_kind(&n.tags),
         }
     };
-    let shown = if parents.is_empty() {
+    let shown = if features.standalone(store, n.id) {
         n.id < 0 || features.point_shown(&n.tags)
     } else {
         kind == SKind::Crossing
@@ -248,6 +248,7 @@ impl App {
         self.last_added = Some((self.server, id));
         self.selected = Some(ERef::node(id));
         self.mode = Mode::Browse;
+        self.open_panel_for_new();
         self.status = match (has_address, note) {
             (true, _) => "Point added with the next address: check it in the side panel".into(),
             (false, Some(why)) => format!("Point added: {why}"),

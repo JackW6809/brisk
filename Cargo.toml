@@ -46,7 +46,7 @@ security-framework = "3"
 # Windows: encrypted secrets (DPAPI), the console of the terminal Brisk was
 # started from, and the user's date format.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security_Cryptography", "Win32_System_Console"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Security_Cryptography", "Win32_System_Console"] }
 
 # Windows: the exe's icon.
 [target.'cfg(windows)'.build-dependencies]
